@@ -2,6 +2,7 @@ package com.aiguard.daemon
 
 import android.os.SystemClock
 import com.aiguard.core.AIGuardJson
+import com.aiguard.core.AllowListSchedule
 import com.aiguard.core.ControllerInfo
 import com.aiguard.core.CoreRuntime
 import com.aiguard.core.EventLevel
@@ -134,7 +135,7 @@ class Guardian(private val selfPackage: String, private val version: String) {
 
     /** 熔断期间允许内核连接的节点服务器/订阅服务器 IPv4（大陆白名单的窄例外） */
     private var allowIPs: List<String> = emptyList()
-    private var lastAllowRefresh: Long? = null
+    private val allowSchedule = AllowListSchedule()
     private var lastResolvedNode: String? = null
     private var lastForcedCheck: Long? = null
 
@@ -630,6 +631,11 @@ class Guardian(private val selfPackage: String, private val version: String) {
         applyGates()
         closeAppsIfNeeded()
 
+        // 不能放进 30 秒一次的慢任务：开机时网络晚于守护进程就绪，例外表为空时白名单熔断会一直解不开
+        if (runtime.hasSubscription && apiUp && allowSchedule.due(now, engine.snapshot.tripped)) {
+            scope.launch { guarded("节点地址解析") { refreshAllowList() } }
+        }
+
         if (lastSlowWork?.let { now - it >= 30_000 } != false) {
             lastSlowWork = now
             slowWork()
@@ -669,7 +675,6 @@ class Guardian(private val selfPackage: String, private val version: String) {
         }
         if (runtime.hasSubscription && apiUp) {
             nodeCount = api.group(GroupName.PROXY)?.all?.count { it != GroupName.AUTO }
-            if (lastAllowRefresh?.let { mono() - it > 600_000 } != false) refreshAllowList()
         }
         if (settings.lockPrivateDns && lastPrivateDnsCheck?.let { mono() - it > 60_000 } != false) {
             lastPrivateDnsCheck = mono()
@@ -682,7 +687,17 @@ class Guardian(private val selfPackage: String, private val version: String) {
 
     /** 解析订阅里的节点服务器和订阅服务器，作为白名单熔断的窄例外（只对 root 内核生效）。结果为空时保留上一次的列表 */
     private suspend fun refreshAllowList() {
-        val content = runCatching { Paths.providerFile.readText() }.getOrNull() ?: return
+        val gen = allowSchedule.begin(mono())
+        var resolvedAny = false
+        try {
+            resolvedAny = resolveAllowList()
+        } finally {
+            allowSchedule.finish(gen, mono(), resolvedAny)
+        }
+    }
+
+    private suspend fun resolveAllowList(): Boolean {
+        val content = runCatching { Paths.providerFile.readText() }.getOrNull() ?: return false
         val hosts = (SubscriptionParser.serverHosts(content) + listOfNotNull(settings.subscription?.host)).distinct().sorted().take(2000)
         val port = runtime.directProbePort
         val ips = sortedSetOf<String>()
@@ -695,10 +710,10 @@ class Guardian(private val selfPackage: String, private val version: String) {
             // 198.18.x 是 fake-ip，不是真实服务器地址
             lists.flatten().filter { FirewallBuilder.isIPv4(it) && !it.startsWith("198.18.") && !it.startsWith("198.19.") }.forEach { ips.add(it) }
         }
-        lastAllowRefresh = mono()
-        if (ips.isEmpty()) return
+        if (ips.isEmpty()) return false
         allowIPs = ips.toList()
         applyProtection()
+        return true
     }
 
     // endregion
@@ -843,6 +858,7 @@ class Guardian(private val selfPackage: String, private val version: String) {
         if (!settings.enabled) return
         epoch++
         engine.handle(FuseSignal.NetworkChanged, mono())
+        allowSchedule.invalidate()
         applyProtection()
         log(EventLevel.INFO, "网络已切换（${primary ?: "无网络"}），重新验证线路")
         fetcher.resetAll()
