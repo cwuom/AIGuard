@@ -86,6 +86,8 @@ object FirewallBuilder {
 
         if (policy is FirewallPolicy.Basic) return restore("filter", listOf(CHAIN), r)
 
+        // fake-ip 网段在 172.16/12 里：不放行 TUN 时，进 TUN 的 fake-ip 连接不能被局域网放行规则带出去
+        add("-d ${CoreRuntime.FAKE_IP_CIDR} -j REJECT")
         for (dst in lan) add("-d $dst -j RETURN")
         add("-p udp --sport 68 --dport 67 -j RETURN")
         add("-m owner --uid-owner $AID_RADIO -j RETURN")
@@ -136,6 +138,7 @@ object FirewallBuilder {
             add("-i $tun -j ACCEPT")
         }
         if (policy !is FirewallPolicy.Basic) {
+            add("-d ${CoreRuntime.FAKE_IP_CIDR} -j REJECT")
             for (dst in lan) add("-d $dst -j RETURN")
             add("-p tcp -j REJECT --reject-with tcp-reset")
             add("-j REJECT")

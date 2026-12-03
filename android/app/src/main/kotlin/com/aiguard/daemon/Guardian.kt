@@ -748,8 +748,7 @@ class Guardian(private val selfPackage: String, private val version: String) {
                     async { if (FirewallBuilder.isIPv4(h)) listOf(h) else fetcher.resolveDirect(h, port) }
                 }.awaitAll()
             }
-            // 198.18.x 是 fake-ip，不是真实服务器地址
-            lists.flatten().filter { FirewallBuilder.isIPv4(it) && !it.startsWith("198.18.") && !it.startsWith("198.19.") }.forEach { ips.add(it) }
+            lists.flatten().filter { FirewallBuilder.isIPv4(it) && !CoreRuntime.isFakeIP(it) }.forEach { ips.add(it) }
         }
         if (ips.isEmpty()) return false
         allowIPs = ips.toList()

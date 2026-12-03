@@ -25,6 +25,17 @@ class ConfigBuilderTest {
     }
 
     @Test
+    fun tunAddressIsPrivate() {
+        // 回归：TUN 地址 198.18.0.1 被 WebRTC 当作本机地址交给网页，检测站判为泄漏，也暴露了在用 Clash 系代理。
+        // mihomo 拿 fake-ip-range 的第一个地址当 TUN 地址，所以整个网段必须在 RFC 1918 私网里
+        val yaml = MihomoConfigBuilder.build(GuardSettings(), runtime)
+        assertTrue(yaml.contains("  fake-ip-range: 172.19.0.1/16\n"))
+        assertFalse(yaml.contains("198.18."))
+        assertTrue(CoreRuntime.FAKE_IP_RANGE.startsWith(CoreRuntime.TUN_ADDRESS + "/"))
+        assertTrue(CoreRuntime.isFakeIP("172.19.3.4") && CoreRuntime.isFakeIP("198.18.0.9") && !CoreRuntime.isFakeIP("172.20.0.1"))
+    }
+
+    @Test
     fun udpAndWebRTCNeverGoDirectInProxyMode() {
         // 回归：智能分流下发往大陆 STUN 服务器（如 stun.miwifi.com）的 UDP 曾经直连，WebRTC 测试能看到本机真实 IP
         val rules = MihomoConfigBuilder.rules(GuardSettings(customDirectDomains = listOf("corp.example.com")).sanitized(), ProxyMode.PROXY)
@@ -328,6 +339,22 @@ class FirewallBuilderTest {
             val nat = rules(FirewallBuilder.nat4(p, ctx))
             assertEquals("-A AIGUARD_DNS -m owner --uid-owner 0 -j RETURN", nat.first())
             assertTrue(nat.contains("-A AIGUARD_DNS -p udp --dport 53 -j REDIRECT --to-ports ${Ports.DNS}"))
+        }
+    }
+
+    @Test
+    fun fakeIPRangeIsRejectedBeforeLANPass() {
+        // fake-ip 网段在 172.16/12 里：熔断且不放行 TUN 时，进 TUN 的 fake-ip 连接不能被局域网放行规则带出去
+        val policies = listOf(FirewallPolicy.LeakGuard(tun), FirewallPolicy.Lockdown, FirewallPolicy.Whitelist(tun, false, emptyList()))
+        for (p in policies) {
+            for ((chain, r) in listOf("AIGUARD_OUT" to rules(FirewallBuilder.filter4(p, ctx)), "AIGUARD_FWD" to rules(FirewallBuilder.forward4(p)))) {
+                val block = r.indexOf("-A $chain -d 172.19.0.0/16 -j REJECT")
+                val lan = r.indexOf("-A $chain -d 172.16.0.0/12 -j RETURN")
+                assertTrue("${p.name}/$chain", block in 0 until lan)
+                // 放行 TUN 时 TUN 规则排在前面，经 TUN 的 DNS 和 fake-ip 连接照常可用
+                val pass = r.indexOfFirst { it.startsWith("-A $chain -o $tun ") }
+                if (p is FirewallPolicy.LeakGuard) assertTrue(pass in 0 until block) else assertEquals(-1, pass)
+            }
         }
     }
 

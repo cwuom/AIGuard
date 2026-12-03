@@ -29,7 +29,18 @@ data class CoreRuntime(
 ) {
     companion object {
         const val TUN_DEVICE = "aiguard"
-        const val TUN_ADDRESS = "198.18.0.1"
+
+        /**
+         * mihomo 固定拿 fake-ip-range 的第一个地址当 TUN 地址（不能单独设置），所以整段放进 RFC 1918 私网：
+         * 浏览器的 WebRTC 会把 TUN 地址当本机候选地址交给网页，私网地址会被换成 mDNS 名字、检测站也不算泄漏；
+         * 以前的 198.18.0.1 是 Clash 系代理的特征地址，网页一看就知道在用代理
+         */
+        const val FAKE_IP_RANGE = "172.19.0.1/16"
+        const val FAKE_IP_CIDR = "172.19.0.0/16"
+        const val TUN_ADDRESS = "172.19.0.1"
+
+        /** 内核解析出的 fake-ip（含 1.0.4 之前的 198.18 旧网段）不是真实服务器地址 */
+        fun isFakeIP(ip: String): Boolean = ip.startsWith("172.19.") || ip.startsWith("198.18.") || ip.startsWith("198.19.")
     }
 }
 
@@ -138,7 +149,7 @@ object MihomoConfigBuilder {
         y.line("  ipv6: false")
         y.line("  cache-algorithm: arc")
         y.line("  enhanced-mode: fake-ip")
-        y.line("  fake-ip-range: 198.18.0.1/16")
+        y.line("  fake-ip-range: ${CoreRuntime.FAKE_IP_RANGE}")
         y.line("  fake-ip-filter-mode: blacklist")
         // NTP 域名不能放进过滤表：拿到真实 IP 后域名规则就匹配不到了
         y.list(
