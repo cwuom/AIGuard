@@ -254,6 +254,26 @@ struct ConfigBuilderTests {
         #expect(!bad.contains("dhcp://"))
     }
 
+    /// 回归：智能分流下发往大陆 STUN 服务器（如 stun.miwifi.com）的 UDP 曾经直连，WebRTC 测试能看到本机真实 IP
+    @Test func udpAndWebRTCNeverGoDirectInProxyMode() {
+        var s = GuardSettings()
+        s.customDirectDomains = ["corp.example.com"]
+        let rules = MihomoConfigBuilder.rules(settings: s.sanitized(), mode: .proxy)
+        let firstAI = rules.firstIndex { $0 == "DOMAIN-SUFFIX,claude.ai,\(GroupName.gateAI)" }!
+        let userDirect = rules.firstIndex(of: "DOMAIN-SUFFIX,corp.example.com,\(GroupName.gateDirect)")!
+        let udp = rules.firstIndex(of: "NETWORK,UDP,\(GroupName.gateMain)")!
+        let stun = rules.firstIndex(of: "DST-PORT,3478/3479/5349/5350/19302-19309,\(GroupName.gateMain)")!
+        let firstDirect = rules.firstIndex { $0.contains(GroupName.gateCN) || $0.hasPrefix("MATCH") }!
+        #expect(firstAI < udp && userDirect < udp && udp < firstDirect && stun < firstDirect)
+        // QUIC 不分大陆与境外一律拒绝，回落 TCP
+        #expect(rules.contains("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT"))
+        #expect(!rules.contains { $0.contains("NOT,((RULE-SET,cn-site))") })
+        // 私有地址的 UDP（局域网投屏、mDNS）仍然直连，且排在 UDP 规则前面
+        #expect(rules.firstIndex(of: "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve")! < udp)
+        // 直连模式本来就不经代理，不加这两条
+        #expect(!MihomoConfigBuilder.rules(settings: s, mode: .direct).contains { $0.hasPrefix("NETWORK,UDP") })
+    }
+
     /// 生成的配置交给真实内核校验（需要先运行 scripts/fetch-core.sh）
     @Test func generatedConfigsPassMihomoValidation() throws {
         let root = repoRoot()

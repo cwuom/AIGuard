@@ -60,6 +60,9 @@ public enum MihomoConfigBuilder {
 
     static let privateCIDRs = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
                                "100.64.0.0/10", "127.0.0.0/8", "224.0.0.0/4", "255.255.255.255/32"]
+    static let quicReject = "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT"
+    /// STUN/TURN 标准端口（含 TLS）与 Google STUN 端口：TCP 的 TURN 也能拿到本机出口 IP
+    static let webRTCPorts = "3478/3479/5349/5350/19302-19309"
     static let testURL = "http://cp.cloudflare.com/generate_204"
     public static let autoCheckIntervalSeconds = 600
     // DNS 服务器全部用 IP，不依赖系统解析；连接方式写死在 # 后缀里，不经过分流规则和闸门，
@@ -222,13 +225,19 @@ public enum MihomoConfigBuilder {
 
         let aiTarget = mode == .proxy ? GroupName.gateAI : "REJECT"
         if mode == .proxy {
-            // 境外 QUIC 经代理不稳定，拒绝后浏览器会立即回落 TCP
-            r.append("AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((RULE-SET,cn-site)))),REJECT")
+            // QUIC 一律拒绝：境外 QUIC 经代理不稳定，大陆 QUIC 也可能是 WebRTC 的 TURN；浏览器会立即回落 TCP
+            r.append(quicReject)
         }
         for line in AIRuleCatalog.ruleLines(disabled: s.disabledAICategories, custom: s.customAIDomains) {
             r.append(line.hasPrefix("IP-CIDR") ? "\(line),\(aiTarget),no-resolve" : "\(line),\(aiTarget)")
         }
         for d in s.customDirectDomains { r.append("DOMAIN-SUFFIX,\(d),\(GroupName.gateDirect)") }
+        if mode == .proxy {
+            // WebRTC 防泄漏：网页可以让浏览器向大陆的 STUN/TURN 服务器发 UDP，直连就会把本机真实 IP 回报给网页。
+            // 所以大陆名单之前，剩下的 UDP 和 STUN/TURN 端口全部走主闸门（代理；熔断时拒绝），绝不直连
+            r.append("NETWORK,UDP,\(GroupName.gateMain)")
+            r.append("DST-PORT,\(webRTCPorts),\(GroupName.gateMain)")
+        }
 
         switch mode {
         case .direct where s.directOnlyMainland && !captive:
