@@ -547,7 +547,7 @@ actor Guardian {
         if let started = coreStartedAt, now.timeIntervalSince(started) > 60, apiUp { restartBackoff = 1 }
 
         // 路由检查是纯系统调用，每秒一次的开销可以忽略
-        tunInterface = RouteInspector.interfaces().first { $0.ipv4 == "198.18.0.1" }?.name
+        tunInterface = RouteInspector.interfaces().first { $0.ipv4 == TunNetwork.address }?.name
         let routeIface = RouteInspector.interface(for: "1.1.1.1")
         // 进程死了立刻判定；进程活着时控制接口要连续 2 次失败才算内核故障，避免一次抖动就全部断网
         let coreUp = core.isRunning && apiFailures < 2
@@ -646,9 +646,8 @@ actor Guardian {
                     if PFRulesBuilder.isIPv4(h) { ips.insert(h); continue }
                     group.addTask { [fetcher, runtime] in await fetcher.resolveDirect(h, viaPort: runtime.directProbePort) }
                 }
-                // 198.18.x 是 fake-ip，不是真实服务器地址
                 for await list in group {
-                    list.filter { PFRulesBuilder.isIPv4($0) && !$0.hasPrefix("198.18.") && !$0.hasPrefix("198.19.") }
+                    list.filter { PFRulesBuilder.isIPv4($0) && !TunNetwork.isFakeIP($0) }
                         .forEach { ips.insert($0) }
                 }
             }

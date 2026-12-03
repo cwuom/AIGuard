@@ -13,6 +13,24 @@ public enum GroupName {
     public static let providerName = "sub"
 }
 
+/// TUN 与 fake-ip 网段。mihomo 固定拿 fake-ip-range 的第一个地址当 TUN 地址（不能单独设置），所以整段放进 RFC 1918 私网：
+/// 浏览器的 WebRTC 会把 TUN 地址当本机候选地址交给网页，私网地址会被换成 mDNS 名字、检测站也不算泄漏；
+/// 以前的 198.18.0.1 是 Clash 系代理的特征地址，网页一看就知道在用代理
+public enum TunNetwork {
+    public static let fakeIPRange = "172.19.0.1/16"
+    public static let cidr = "172.19.0.0/16"
+    public static let address = "172.19.0.1"
+    /// 系统 DNS 锁定的地址，在 TUN 的 /30 里，由 dns-hijack 接管
+    public static let dns = "172.19.0.2"
+    /// 1.2.3 之前的 TUN DNS，升级时也要认作自己设的
+    public static let legacyDNS = "198.18.0.2"
+
+    /// 内核解析出的 fake-ip（含旧网段）不是真实服务器地址
+    public static func isFakeIP(_ ip: String) -> Bool {
+        ip.hasPrefix("172.19.") || ip.hasPrefix("198.18.") || ip.hasPrefix("198.19.")
+    }
+}
+
 /// 守护进程运行期参数（端口、密钥等），与用户设置分开
 public struct CoreRuntime: Sendable, Equatable {
     public var controllerPort: Int
@@ -134,7 +152,7 @@ public enum MihomoConfigBuilder {
         y.line("  ipv6: false")
         y.line("  cache-algorithm: arc")
         y.line("  enhanced-mode: fake-ip")
-        y.line("  fake-ip-range: 198.18.0.1/16")
+        y.line("  fake-ip-range: \(TunNetwork.fakeIPRange)")
         y.line("  fake-ip-filter-mode: blacklist")
         // NTP 域名不能放进过滤表：拿到真实 IP 后域名规则就匹配不到了
         let fakeIPFilter = ["rule-set:cn-site", "*.lan", "*.local", "*.localdomain", "*.home.arpa", "+.msftconnecttest.com",

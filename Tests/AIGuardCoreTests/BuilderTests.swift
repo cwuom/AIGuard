@@ -274,6 +274,21 @@ struct ConfigBuilderTests {
         #expect(!MihomoConfigBuilder.rules(settings: s, mode: .direct).contains { $0.hasPrefix("NETWORK,UDP") })
     }
 
+    /// 回归：TUN 地址 198.18.0.1 被 WebRTC 当作本机地址交给网页，检测站判为泄漏，也暴露了在用 Clash 系代理。
+    /// mihomo 拿 fake-ip-range 的第一个地址当 TUN 地址，所以整个网段必须在 RFC 1918 私网里
+    @Test func tunAddressIsPrivate() {
+        let yaml = MihomoConfigBuilder.build(settings: GuardSettings(), runtime: runtime)
+        #expect(yaml.contains("  fake-ip-range: 172.19.0.1/16\n"))
+        #expect(!yaml.contains("198.18."))
+        #expect(TunNetwork.fakeIPRange.hasPrefix(TunNetwork.address + "/"))
+        for ip in [TunNetwork.address, TunNetwork.dns] {
+            let p = ip.split(separator: ".").compactMap { Int($0) }
+            #expect(p[0] == 172 && (16...31).contains(p[1]), "\(ip) 必须在 172.16.0.0/12")
+            #expect(ip.hasPrefix("172.19.0."), "TUN 与 DNS 都在 TUN 的 /30 里")
+        }
+        #expect(TunNetwork.isFakeIP("172.19.3.4") && TunNetwork.isFakeIP("198.18.0.9") && !TunNetwork.isFakeIP("172.20.0.1"))
+    }
+
     /// 生成的配置交给真实内核校验（需要先运行 scripts/fetch-core.sh）
     @Test func generatedConfigsPassMihomoValidation() throws {
         let root = repoRoot()
@@ -368,6 +383,20 @@ struct PFRulesTests {
         // 路径或网卡名非法时退回全部断网
         let bad = PFRulesBuilder.rules(for: .whitelist(tun: "utun199", allowTUN: true, cnTable: "/tmp/x\" pass all", allow: []))
         #expect(bad == PFRulesBuilder.rules(for: .lockdown))
+    }
+
+    /// fake-ip 网段在 172.16/12 里：熔断时进 TUN 的 fake-ip 连接不能被局域网放行规则带出去
+    @Test func fakeIPRangeIsBlockedBeforeLANPass() {
+        for policy in [PFPolicy.leakGuard(tun: "utun199"), .lockdown,
+                       .whitelist(tun: "utun199", allowTUN: false, cnTable: "/dev/null", allow: [])] {
+            let lines = PFRulesBuilder.rules(for: policy).split(separator: "\n").map(String.init)
+            let block = lines.firstIndex(of: "block return out quick inet from any to 172.19.0.0/16")
+            let lan = lines.firstIndex { $0.hasPrefix("pass out quick inet from any to { 10.0.0.0/8") }
+            #expect(block != nil && lan != nil && block! < lan!, "\(policy.name)")
+        }
+        // 放行 TUN 时，TUN 规则在最前面，DNS（锁在 TUN 网段里）照常可用
+        let leak = PFRulesBuilder.rules(for: .leakGuard(tun: "utun199")).split(separator: "\n").map(String.init)
+        #expect(leak.firstIndex(of: "pass out quick on utun199 all no state")! < leak.firstIndex(of: PFRulesBuilder.fakeIPBlock)!)
     }
 
     @Test func lockdownEndsWithBlockAll() {

@@ -299,7 +299,7 @@ enum RouteInspector {
         return nil
     }
 
-    /// 找到挂着指定 IPv4 地址的网卡（TUN 网卡地址固定在 198.18.0.1）
+    /// 列出各网卡的 IPv4 地址（TUN 网卡地址固定在 TunNetwork.address）
     static func interfaces() -> [(name: String, ipv4: String)] {
         var out: [(String, String)] = []
         var ifap: UnsafeMutablePointer<ifaddrs>?
@@ -366,7 +366,7 @@ struct ServiceBackup {
 
 /// 把每个网络服务的系统 DNS 锁到 TUN 网段里的地址，查询全部进内核（再由内核走 DoH）
 final class SystemDNSLock: @unchecked Sendable {
-    static let tunDNS = "198.18.0.2"
+    static let tunDNS = TunNetwork.dns
     private let backup: ServiceBackup
     private let lock = NSLock()
     private(set) var lockedCount = 0
@@ -390,9 +390,10 @@ final class SystemDNSLock: @unchecked Sendable {
         var targets: [String] = []
         for svc in NetworkServices.list() {
             guard let cur = current(svc) else { continue }
-            if cur == Self.tunDNS { targets.append(svc); continue }
-            // 198.18.x 是 TUN 网段（内核或上次运行留下的），不能当成原始设置
-            if saved[svc] == nil, !cur.hasPrefix("198.18.") { saved[svc] = cur }
+            // 旧版的 TUN DNS 也是自己设的：照样改成新地址，原始设置以备份为准
+            if cur == Self.tunDNS || cur == TunNetwork.legacyDNS { targets.append(svc); continue }
+            // TUN 网段（内核或上次运行留下的）不能当成原始设置
+            if saved[svc] == nil, !TunNetwork.isFakeIP(cur) { saved[svc] = cur }
             if saved[svc] != nil { targets.append(svc) }
         }
         guard backup.write(saved) else {

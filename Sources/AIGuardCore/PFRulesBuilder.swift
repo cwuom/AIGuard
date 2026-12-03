@@ -40,6 +40,8 @@ public enum PFRulesBuilder {
         "pass out quick inet proto { tcp udp } from any to any port { 53 853 } user 0 no state",
         "block return out quick proto { tcp udp } from any to any port { 53 853 }",
     ]
+    /// fake-ip 网段在局域网段里，熔断且不放行 TUN 时，不能被下面的局域网放行规则带进 TUN
+    static let fakeIPBlock = "block return out quick inet from any to \(TunNetwork.cidr)"
     static let ipv6Guard = [
         "pass out quick inet6 from any to { fe80::/10 ff00::/8 } no state",
         "block return out quick inet6 all",
@@ -58,6 +60,7 @@ public enum PFRulesBuilder {
             r += ipv6Guard
             if case .leakGuard = policy {
                 r += [
+                    fakeIPBlock,
                     "pass out quick inet from any to \(lan) no state",
                     "pass out quick inet proto udp from any port 68 to any port 67 no state",
                     "block drop out quick proto { tcp udp } all \(humanUsers)",
@@ -81,6 +84,7 @@ public enum PFRulesBuilder {
             ]
             r += ipv6Guard
             r += [
+                fakeIPBlock,
                 "pass out quick inet from any to \(lan) no state",
                 "pass out quick inet proto udp from any port 68 to any port 67 no state",
             ]
@@ -92,6 +96,7 @@ public enum PFRulesBuilder {
             r += dnsGuard
             r += ipv6Guard
             r += [
+                fakeIPBlock,
                 "pass out quick inet from any to \(lan) no state",
                 "pass out quick inet proto udp from any port 68 to any port 67 no state",
                 "pass out quick proto { tcp udp } all user 0 no state",
