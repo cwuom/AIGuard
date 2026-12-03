@@ -30,6 +30,37 @@ class Ipv6TargetsTest {
     }
 
     @Test
+    fun numericRouteTablesMapBackToInterfaces() {
+        // 回归：Android 17（PLK110）上 `ip rule` 只显示表号，蜂窝上网网卡 rmnet_data1 被当成「查不到」跳过，公网 IPv6 经 WebRTC 泄漏
+        val android17 = """
+            0:	from all lookup local
+            9000:	from all iif aiguard goto 9010
+            9001:	not from all iif lo lookup 2022
+            11000:	from all iif lo oif rmnet_data1 uidrange 0-0 lookup 1021
+            15040:	from all fwmark 0x100ad/0x1ffff iif lo uidrange 10349-10349 lookup 1021
+            16000:	from all fwmark 0x10063/0x1ffff iif lo lookup 97
+            16000:	from all fwmark 0xd0001/0xdffff iif lo lookup 1023
+            16000:	from all fwmark 0x1009e/0x1ffff iif lo lookup 1055
+            16000:	from all fwmark 0x100ad/0x1ffff iif lo lookup 1021
+            16000:	from all fwmark 0xd00b0/0xdffff iif lo lookup 1022
+            16000:	from all fwmark 0xd00b1/0xdffff iif lo lookup 1050
+            31000:	from all fwmark 0x0/0xffff iif lo lookup 1021
+        """.trimIndent()
+        val ifindex = mapOf("rmnet_data0" to 23, "rmnet_data1" to 21, "rmnet_data2" to 22, "rmnet_data5" to 50, "wlan2" to 55, "lo" to 1)
+        val r = Ipv6Targets.parseRestricted(android17, Ipv6Targets.routeTables(ifindex))
+        assertEquals(false, r["rmnet_data1"])
+        assertEquals(true, r["rmnet_data0"])
+        assertEquals(true, r["rmnet_data2"])
+        assertEquals(true, r["rmnet_data5"])
+        assertEquals(false, r["wlan2"])
+        val all = listOf(Ipv6Targets.Iface("rmnet_data1", true), Ipv6Targets.Iface("rmnet_data2", false), Ipv6Targets.Iface("rmnet_data0", false))
+        assertEquals(Decision.DISABLE, Ipv6Targets.decide(all[0], all, r))
+        // 没有映射时仍是「查不到」，不会误关 IMS
+        assertEquals(Decision.SKIP_UNKNOWN, Ipv6Targets.decide(all[0], all, Ipv6Targets.parseRestricted(android17)))
+        assertTrue(Ipv6Targets.routeTables(mapOf("x" to 0)).isEmpty())
+    }
+
+    @Test
     fun dualStackCellularIsDisabled() {
         // 回归：蜂窝网卡曾经整体跳过，公网 IPv6 地址留在 rmnet 上，网页经 WebRTC 能读到
         val all = listOf(Ipv6Targets.Iface("rmnet_data2", true), Ipv6Targets.Iface("wlan0", true))

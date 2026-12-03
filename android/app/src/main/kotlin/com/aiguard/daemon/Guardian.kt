@@ -145,6 +145,7 @@ class Guardian(private val selfPackage: String, private val version: String) {
     private var hookWarningShown = false
     private var ipv6Blocked: Boolean? = null
     private var ipv6IssueKey: String? = null
+    private var ipv6UnknownTicks: Map<String, Int> = emptyMap()
     private var lastIPv6Check: Long? = null
     private var lastSlowWork: Long? = null
     private var lastSubscriptionCheck: Long? = null
@@ -513,6 +514,7 @@ class Guardian(private val selfPackage: String, private val version: String) {
         if (enabled && settings.disableSystemIPv6) enforceIpv6(NetInspector.interfaces()) else {
             withContext(Dispatchers.IO) { ipv6Switch.restoreAll() }
             ipv6IssueKey = null
+            ipv6UnknownTicks = emptyMap()
         }
         val dnsChanged = withContext(Dispatchers.IO) {
             if (enabled && dns) privateDns.lock() else {
@@ -537,11 +539,22 @@ class Guardian(private val selfPackage: String, private val version: String) {
             return
         }
         val ipv6Only = result.skipped.filterValues { it == Ipv6Targets.Decision.SKIP_IPV6_ONLY }.keys
-        // 同样的问题只提示一次；IMS 和刚接入、还没登记网络的蜂窝网卡属于正常情况，不提示
-        val key = "${result.failed}|$ipv6Only"
+        // 刚接入的蜂窝网卡还没登记网络，查不到属于正常；持续 10 秒还查不到就是识别失败，要提示出来
+        val unknownNow = result.skipped.filterValues { it == Ipv6Targets.Decision.SKIP_UNKNOWN }.keys
+        ipv6UnknownTicks = ipv6UnknownTicks.filterKeys { it in unknownNow } + unknownNow.associateWith { (ipv6UnknownTicks[it] ?: 0) + 1 }
+        val unknown = ipv6UnknownTicks.filterValues { it >= 10 }.keys
+        // 同样的问题只提示一次；IMS 网卡属于正常情况，不提示
+        val key = "${result.failed}|$ipv6Only|$unknown"
         if (key == ipv6IssueKey) return
         ipv6IssueKey = key
         if (result.failed.isNotEmpty()) log(EventLevel.WARNING, "以下网卡的 IPv6 无法关闭，仅靠防火墙封锁：${result.failed.joinToString("、")}")
+        if (unknown.isNotEmpty()) {
+            log(
+                EventLevel.WARNING,
+                "没能识别蜂窝网卡（${unknown.joinToString("、")}）属于哪个网络，为保住通话没有关它的 IPv6：IPv6 出站仍被防火墙拒绝，" +
+                    "但网页可能经 WebRTC 读到本机的公网 IPv6 地址",
+            )
+        }
         if (ipv6Only.isNotEmpty()) {
             log(
                 EventLevel.WARNING,

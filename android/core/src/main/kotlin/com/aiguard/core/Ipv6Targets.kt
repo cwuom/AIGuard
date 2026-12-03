@@ -51,19 +51,27 @@ object Ipv6Targets {
 
     private val explicitRule = Regex("""fwmark 0x([0-9a-fA-F]+)/0x([0-9a-fA-F]+) iif lo (?:uidrange \S+ )?lookup (\S+)""")
 
+    /** netd 的路由表号 = 网卡 ifindex + 1000 */
+    private const val ROUTE_TABLE_OFFSET = 1000
+
+    /** 路由表号 → 网卡名。读不到 rt_tables 时 `ip rule` 只显示表号（如 `lookup 1021`），要靠它换回网卡名 */
+    fun routeTables(ifindex: Map<String, Int>): Map<String, String> =
+        ifindex.entries.filter { it.value > 0 }.associate { (it.value + ROUTE_TABLE_OFFSET).toString() to it.key }
+
     /**
      * 解析 `ip rule show`。netd 给每个网络装一条「显式选择网络」规则：fwmark 低 16 位是 netId、第 16 位是显式选择位、
      * 第 18–19 位是网络权限（0 普通，1 后台网络，3 系统专用即受限网络）。
-     * 一个网卡只要有一条非受限的规则，就算普通 App 能用的网络
+     * 一个网卡只要有一条非受限的规则，就算普通 App 能用的网络。tables 见 [routeTables]
      */
-    fun parseRestricted(ipRule: String): Map<String, Boolean> {
+    fun parseRestricted(ipRule: String, tables: Map<String, String> = emptyMap()): Map<String, Boolean> {
         val out = HashMap<String, Boolean>()
         for (m in explicitRule.findAll(ipRule)) {
             val mark = m.groupValues[1].toLongOrNull(16) ?: continue
             val mask = m.groupValues[2].toLongOrNull(16) ?: continue
             if (mask and 0x1ffffL != 0x1ffffL || mark and 0x10000L == 0L) continue
             val permission = (mark and mask) shr 18 and 3L
-            val iface = m.groupValues[3]
+            val target = m.groupValues[3]
+            val iface = tables[target] ?: target
             out[iface] = (out[iface] ?: true) && permission == 3L
         }
         return out

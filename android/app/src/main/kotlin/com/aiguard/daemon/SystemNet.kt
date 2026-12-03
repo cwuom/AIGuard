@@ -15,7 +15,7 @@ import java.net.Socket
 
 /** 网卡与路由状态（每秒读一次，全是本地系统调用） */
 object NetInspector {
-    data class Iface(val name: String, val ipv4: List<String>)
+    data class Iface(val name: String, val ipv4: List<String>, val index: Int = 0)
 
     /** 不算物理网络的接口：回环、TUN（含本软件和其他 VPN）、虚拟网卡 */
     private val virtualPrefixes = listOf("lo", "tun", "dummy", "ifb", "p2p", "sit", "ip6tnl", "ip_vti", "ip6_vti", "gre", "erspan", "bond", "veth")
@@ -23,7 +23,7 @@ object NetInspector {
     fun interfaces(): List<Iface> = runCatching {
         NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
             .filter { runCatching { it.isUp }.getOrDefault(false) }
-            .map { ni -> Iface(ni.name, ni.inetAddresses.toList().filterIsInstance<Inet4Address>().mapNotNull { it.hostAddress }) }
+            .map { ni -> Iface(ni.name, ni.inetAddresses.toList().filterIsInstance<Inet4Address>().mapNotNull { it.hostAddress }, ni.index) }
     }.getOrDefault(emptyList())
 
     fun isPhysical(name: String): Boolean = name != CoreRuntime.TUN_DEVICE && virtualPrefixes.none { name.startsWith(it) }
@@ -53,7 +53,7 @@ object NetInspector {
     fun networkRestrictions(list: List<Iface>): Map<String, Boolean> {
         if (list.none { Ipv6Targets.isCellular(it.name) }) return emptyMap()
         val r = Shell.run("/system/bin/ip", "-4", "rule", "show", timeoutMs = 3000)
-        return if (r.ok) Ipv6Targets.parseRestricted(r.out) else emptyMap()
+        return if (r.ok) Ipv6Targets.parseRestricted(r.out, Ipv6Targets.routeTables(list.associate { it.name to it.index })) else emptyMap()
     }
 
     /** 其他 TUN（VPN App、别的代理模块）会抢路由 */
