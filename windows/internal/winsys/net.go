@@ -12,8 +12,17 @@ import (
 // TunAlias 是 mihomo 创建的 wintun 网卡名，与 core.TUN_DEVICE 一致
 const TunAlias = "AIGuard"
 
-// TunDNS 是 TUN 网段里由 mihomo dns-hijack 接管的地址，各网卡的 DNS 锁到这里
-const TunDNS = "198.18.0.2"
+// TunDNS 是 TUN 网段（core.TunAddress 所在的 /30）里由 mihomo dns-hijack 接管的地址，各网卡的 DNS 锁到这里
+const TunDNS = "172.19.0.2"
+
+// LegacyTunDNS 是 1.1.3 之前的 TUN DNS：升级时也认作自己设的，原始设置以备份为准
+const LegacyTunDNS = "198.18.0.2"
+
+// IsTunDNS 判断网卡当前的 DNS 是不是 AIGuard 锁定的值
+func IsTunDNS(cur string) bool {
+	cur = strings.TrimSpace(cur)
+	return cur == TunDNS || cur == LegacyTunDNS
+}
 
 // Iface 是一块网卡的快照
 type Iface struct {

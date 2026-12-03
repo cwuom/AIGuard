@@ -147,7 +147,7 @@ func TestLeakGuardOnlyTunReachesInternet(t *testing.T) {
 		{"DHCP", pkt{app: `C:\Windows\System32\svchost.exe`, remote: netip.MustParseAddr("255.255.255.255"), port: 67, local: 68, proto: ProtoUDP, luid: 7}, Permit},
 		{"明文 DNS 发往路由器", pkt{app: `C:\Windows\System32\svchost.exe`, remote: router, port: 53, proto: ProtoUDP, luid: 7}, Block},
 		{"DoT 直连", pkt{app: browser, remote: google, port: 853, proto: ProtoTCP, luid: 7}, Block},
-		{"DNS 经 TUN", pkt{app: `C:\Windows\System32\svchost.exe`, remote: netip.MustParseAddr("198.18.0.2"), port: 53, proto: ProtoUDP, luid: tun}, Permit},
+		{"DNS 经 TUN", pkt{app: `C:\Windows\System32\svchost.exe`, remote: netip.MustParseAddr("172.19.0.2"), port: 53, proto: ProtoUDP, luid: tun}, Permit},
 		{"内核引导 DNS", pkt{app: ctx.CoreExe, remote: netip.MustParseAddr("223.5.5.5"), port: 53, proto: ProtoUDP, luid: 7}, Permit},
 		{"内核明文 DNS 发往境外", pkt{app: ctx.CoreExe, remote: netip.MustParseAddr("8.8.8.8"), port: 53, proto: ProtoUDP, luid: 7}, Block},
 		{"界面连控制端口", pkt{app: ctx.UIExe, remote: netip.MustParseAddr("127.0.0.1"), port: 19097, proto: ProtoTCP, loopback: true}, Permit},
@@ -200,7 +200,7 @@ func TestWhitelistBeforeGateConfirmed(t *testing.T) {
 		p    pkt
 		want Action
 	}{
-		{"闸门确认前 TUN 不放行", pkt{app: browser, remote: netip.MustParseAddr("198.18.0.9"), port: 443, luid: tun}, Block},
+		{"闸门确认前 TUN 不放行", pkt{app: browser, remote: netip.MustParseAddr("172.19.0.9"), port: 443, luid: tun}, Block},
 		{"大陆 IP 直连", pkt{app: browser, remote: cnIP, port: 443, luid: 7}, Permit},
 		{"境外直连", pkt{app: browser, remote: google, port: 443, luid: 7}, Block},
 		{"内核连节点", pkt{app: ctx.CoreExe, remote: node, port: 443, luid: 7}, Permit},
@@ -217,11 +217,30 @@ func TestWhitelistBeforeGateConfirmed(t *testing.T) {
 
 func TestWhitelistAfterGateConfirmed(t *testing.T) {
 	r := build(t, Policy{Kind: Whitelist, TunLUID: tun, AllowTun: true})
-	if verdict(r, pkt{app: browser, remote: netip.MustParseAddr("198.18.0.9"), port: 443, luid: tun}) != Permit {
+	if verdict(r, pkt{app: browser, remote: netip.MustParseAddr("172.19.0.9"), port: 443, luid: tun}) != Permit {
 		t.Fatal("闸门确认后进入 TUN 的流量由内核按域名把关")
 	}
 	if verdict(r, pkt{app: browser, remote: google, port: 443, luid: 7}) != Block {
 		t.Fatal("境外直连仍要拦")
+	}
+}
+
+// fake-ip 网段在 172.16/12 里：熔断且不放行 TUN 时，进 TUN 的 fake-ip 连接不能被局域网放行规则带出去
+func TestFakeIPNeedsTunPermit(t *testing.T) {
+	fake := netip.MustParseAddr("172.19.3.4")
+	for _, p := range []Policy{{Kind: Lockdown, TunLUID: tun}, {Kind: Whitelist, TunLUID: tun}, {Kind: LeakGuard}} {
+		r := build(t, p)
+		if verdict(r, pkt{app: browser, remote: fake, port: 443, proto: ProtoTCP, luid: tun}) != Block {
+			t.Errorf("%s：不放行 TUN 时 fake-ip 不能借局域网规则出去", p.Kind)
+		}
+		if verdict(r, pkt{app: browser, remote: netip.MustParseAddr("172.20.0.1"), port: 80, proto: ProtoTCP, luid: 7}) != Permit {
+			t.Errorf("%s：fake-ip 网段之外的 172.16/12 局域网照常放行", p.Kind)
+		}
+	}
+	for _, p := range []Policy{{Kind: LeakGuard, TunLUID: tun}, {Kind: Whitelist, TunLUID: tun, AllowTun: true}} {
+		if verdict(build(t, p), pkt{app: browser, remote: fake, port: 443, proto: ProtoTCP, luid: tun}) != Permit {
+			t.Errorf("%s：放行 TUN 时 fake-ip 连接照常进 TUN", p.Kind)
+		}
 	}
 }
 

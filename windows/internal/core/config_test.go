@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -44,6 +45,17 @@ func TestAIRulesComeBeforeMainlandDirectRules(t *testing.T) {
 	for _, rule := range rules {
 		check(t, !strings.Contains(rule, "claude") || !strings.HasSuffix(rule, ",DIRECT"), rule)
 	}
+}
+
+// 回归：TUN 地址 198.18.0.1 被 WebRTC 当作本机地址交给网页，检测站判为泄漏，也暴露了在用 Clash 系代理。
+// mihomo 拿 fake-ip-range 的第一个地址当 TUN 地址，所以整个网段必须在 RFC 1918 私网里
+func TestTunAddressIsPrivate(t *testing.T) {
+	yaml := BuildMihomoConfig(DefaultSettings(), builderRuntime(), false, "")
+	has(t, yaml, "  fake-ip-range: 172.19.0.1/16\n")
+	lacks(t, yaml, "198.18.")
+	check(t, strings.HasPrefix(FakeIPRange, TunAddress+"/"), "the TUN address is the first address of the fake-ip range")
+	prefix := netip.MustParsePrefix(FakeIPCIDR)
+	check(t, netip.MustParsePrefix("172.16.0.0/12").Overlaps(prefix) && prefix.Contains(netip.MustParseAddr(TunAddress)), "fake-ip range must be RFC 1918")
 }
 
 // 回归：智能分流下发往大陆 STUN 服务器（如 stun.miwifi.com）的 UDP 曾经直连，WebRTC 测试能看到本机真实 IP
@@ -266,12 +278,12 @@ func TestMihomoYAMLMatchesKotlin(t *testing.T) {
 		adapter string
 		sha256  string
 	}{
-		{"proxy-smart", ModeProxy, RoutingSmart, true, false, "", "0b6334805ed262259ba166a60600dda8b0ba941499f83f1ba065bfb8b17ef8ff"},
-		{"proxy-global", ModeProxy, RoutingGlobal, true, false, "", "0b6334805ed262259ba166a60600dda8b0ba941499f83f1ba065bfb8b17ef8ff"},
-		{"direct-sub", ModeDirect, RoutingSmart, true, false, "", "56f6a9e15430a164a716f573d1339ac2358f45b4dacff912440bab4f10c4cadc"},
-		{"direct-no-sub", ModeDirect, RoutingSmart, false, false, "", "9ad22d29bd871c2a915060acb287b1d526f873821d5fe67be00318a4d75af7e2"},
-		{"captive-dhcp", ModeProxy, RoutingSmart, true, true, "wlan0", "6b96a5b473c5170ba19418cde892aec0476971bdd8e162d6e840cb12d847ca50"},
-		{"captive-domestic", ModeProxy, RoutingSmart, true, true, "以太网", "a30c6869cdd680dd99d2459338d70ebddfe67ee45681a038eb388c8e319d1ec1"},
+		{"proxy-smart", ModeProxy, RoutingSmart, true, false, "", "081e64d27e22a53f711efa27e067b93f4280ec25d3d52830f38662e8e6891b20"},
+		{"proxy-global", ModeProxy, RoutingGlobal, true, false, "", "081e64d27e22a53f711efa27e067b93f4280ec25d3d52830f38662e8e6891b20"},
+		{"direct-sub", ModeDirect, RoutingSmart, true, false, "", "84fca9e6f553cb9970ded29b42fb4a24c8bbf60f87963aeece22c1051d4b0a77"},
+		{"direct-no-sub", ModeDirect, RoutingSmart, false, false, "", "dc04da83908ede74f27b779a30c3fdd8e4f864ca7c458381f70f077ed84c109d"},
+		{"captive-dhcp", ModeProxy, RoutingSmart, true, true, "wlan0", "5935534343a65dcb4cf4f654aeaa5a6124e1e9ba53e2f1330c9c3a91046581ab"},
+		{"captive-domestic", ModeProxy, RoutingSmart, true, true, "以太网", "30b3564b371028fff9797df47c37ac271d3612e4b21a656c34eb053a3ab3ebc9"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, rt := DefaultSettings(), builderRuntime()

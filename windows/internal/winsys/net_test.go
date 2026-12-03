@@ -5,10 +5,10 @@ import "testing"
 func TestFingerprintIgnoresTunAndOrder(t *testing.T) {
 	a := []Iface{
 		{GUID: "{A}", Alias: "Wi-Fi", IPv4: []string{"192.168.1.5"}, Gateways: []string{"192.168.1.1"}, Up: true, Physical: true},
-		{GUID: "{T}", Alias: TunAlias, IPv4: []string{"198.18.0.1"}, Up: true, Tunnel: true},
+		{GUID: "{T}", Alias: TunAlias, IPv4: []string{"172.19.0.1"}, Up: true, Tunnel: true},
 	}
 	b := []Iface{
-		{GUID: "{T}", Alias: TunAlias, IPv4: []string{"198.18.0.1"}, Up: true, Tunnel: true},
+		{GUID: "{T}", Alias: TunAlias, IPv4: []string{"172.19.0.1"}, Up: true, Tunnel: true},
 		{GUID: "{A}", Alias: "Wi-Fi", IPv4: []string{"192.168.1.5"}, Gateways: []string{"192.168.1.1"}, Up: true, Physical: true},
 	}
 	if Fingerprint(a) != Fingerprint(b) {

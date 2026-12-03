@@ -16,12 +16,20 @@ const (
 	GroupInternalPrefix      = "AIGUARD-"
 	GroupProvider            = "sub"
 	TunDevice                = "AIGuard"
-	TunAddress               = "198.18.0.1"
+	TunAddress               = "172.19.0.1"
 	TestURL                  = "http://cp.cloudflare.com/generate_204"
 	AutoCheckIntervalSeconds = 600
 
 	infoNodeWords   = "剩余|流量|到期|过期|有效期|expire|官网|网址|重置|套餐|订阅|traffic|频道|群组|telegram|客服|公告"
 	defaultTunStack = "mixed"
+)
+
+// mihomo 固定拿 fake-ip-range 的第一个地址当 TUN 地址（不能单独设置），所以整段放进 RFC 1918 私网：
+// 浏览器的 WebRTC 会把 TUN 地址当本机候选地址交给网页，私网地址会被换成 mDNS 名字、检测站也不算泄漏；
+// 以前的 198.18.0.1 是 Clash 系代理的特征地址，网页一看就知道在用代理
+const (
+	FakeIPRange = "172.19.0.1/16"
+	FakeIPCIDR  = "172.19.0.0/16"
 )
 
 type CoreRuntime struct {
@@ -151,7 +159,7 @@ func BuildMihomoConfig(raw GuardSettings, rt CoreRuntime, captive bool, captiveI
 	} else {
 		y.Line("  enhanced-mode: fake-ip")
 	}
-	y.Line("  fake-ip-range: 198.18.0.1/16")
+	y.Line("  fake-ip-range: " + FakeIPRange)
 	y.Line("  fake-ip-filter-mode: blacklist")
 	// NTP needs fake IPs so mihomo can still match its domain rules
 	y.List("  fake-ip-filter", []string{

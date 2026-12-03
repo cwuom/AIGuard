@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -388,7 +389,7 @@ func (f *fakeFetcher) ExitTrace(context.Context, int) (*core.ExitTrace, bool) {
 
 func (f *fakeFetcher) ResolveDirect(_ context.Context, host string, _ int) ([]string, bool) {
 	f.calls.add("resolve:" + host)
-	return []string{"198.18.0.1", "198.19.255.255", "203.0.113.2", "2001:db8::1"}, true
+	return []string{"172.19.0.5", "198.18.0.1", "198.19.255.255", "203.0.113.2", "2001:db8::1"}, true
 }
 
 type fixture struct {
@@ -1607,5 +1608,21 @@ func TestManualLatchBeatsGameModeEvenIfReasonChanges(t *testing.T) {
 	}
 	if k := b.firewall.Current().Kind; k == wfpolicy.Game {
 		t.Fatal("手动锁定期间即使熔断原因变了也不能回到游戏模式策略")
+	}
+}
+
+// 三处 fake-ip 网段（内核配置、WFP 规则、系统 DNS）必须一致，否则 DNS 锁到 TUN 外或者 fake-ip 绕过防火墙
+func TestFakeIPRangeConsistent(t *testing.T) {
+	prefix := netip.MustParsePrefix(core.FakeIPCIDR)
+	if wfpolicy.FakeIP != prefix {
+		t.Fatalf("wfpolicy.FakeIP %v 与 core.FakeIPCIDR %v 不一致", wfpolicy.FakeIP, prefix)
+	}
+	tun := netip.MustParseAddr(core.TunAddress)
+	dns := netip.MustParseAddr(winsys.TunDNS)
+	if tunNet := netip.PrefixFrom(tun, 30).Masked(); !prefix.Contains(tun) || !tunNet.Contains(dns) {
+		t.Fatalf("TUN 地址 %v 与 DNS %v 必须在 fake-ip 网段的同一个 /30 里", tun, dns)
+	}
+	if !isFakeIP(netip.MustParseAddr("172.19.0.5")) || !isFakeIP(netip.MustParseAddr("198.18.0.1")) || isFakeIP(netip.MustParseAddr("203.0.113.2")) {
+		t.Fatal("isFakeIP 要认新旧两个网段")
 	}
 }

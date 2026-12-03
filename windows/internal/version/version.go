@@ -2,4 +2,4 @@
 package version
 
 // Version 是界面与防护服务共用的版本号；界面据此判断服务是否需要升级
-var Version = "1.1.2"
+var Version = "1.1.3"

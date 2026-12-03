@@ -82,8 +82,8 @@ func (l *DNSLock) Lock(ifaces []Iface) (changed bool, failed []string) {
 		if strings.TrimSpace(cur) == TunDNS {
 			continue
 		}
-		// 已有备份说明之前锁过、后来被改回去了：保留最早的原始值
-		if _, ok := l.saved[i.GUID]; !ok {
+		// 已有备份说明之前锁过、后来被改回去了：保留最早的原始值；旧版的 TUN DNS 不能当成原始值
+		if _, ok := l.saved[i.GUID]; !ok && !IsTunDNS(cur) {
 			l.saved[i.GUID] = cur
 			// 先落盘备份再改系统设置，崩溃后也能恢复
 			if err := writeJSON(l.backup, l.saved); err != nil {
@@ -108,7 +108,7 @@ func (l *DNSLock) Restore() (failed []string) {
 	for guid, orig := range l.saved {
 		cur, err := readNameServer(guid)
 		// 用户在锁定期间自己改成了别的值，就尊重用户的新设置
-		if err == nil && strings.TrimSpace(cur) != TunDNS {
+		if err == nil && !IsTunDNS(cur) {
 			delete(l.saved, guid)
 			continue
 		}

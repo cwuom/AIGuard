@@ -134,7 +134,7 @@ const (
 	ProtoUDP uint8 = 17
 )
 
-// 权重从高到低：控制端口保护 > 回环 > TUN > 内核 DNS > 拦截明文 DNS > 局域网/DHCP > 内核与服务 > 大陆 IP > 兜底拦截
+// 权重从高到低：控制端口保护 > 回环 > TUN > 内核 DNS > 拦截明文 DNS、fake-ip > 局域网/DHCP > 内核与服务 > 大陆 IP > 兜底拦截
 const (
 	wControlAllow uint8 = 15
 	wControlBlock uint8 = 14
@@ -142,6 +142,7 @@ const (
 	wTun          uint8 = 12
 	wCoreDNS      uint8 = 11
 	wBlockDNS     uint8 = 10
+	wFakeIP       uint8 = 10
 	wLAN          uint8 = 9
 	wSelf         uint8 = 8
 	wCN           uint8 = 7
@@ -169,6 +170,10 @@ var LAN = []netip.Prefix{
 	netip.MustParsePrefix("224.0.0.0/4"),
 	netip.MustParsePrefix("255.255.255.255/32"),
 }
+
+// FakeIP 是内核的 fake-ip 网段（与 core.FakeIPCIDR 一致）。它在 172.16/12 里，
+// 熔断且不放行 TUN 时，进 TUN 的 fake-ip 连接不能被局域网放行规则带出去
+var FakeIP = netip.MustParsePrefix("172.19.0.0/16")
 
 var lan6 = []netip.Prefix{
 	netip.MustParsePrefix("fe80::/10"),
@@ -261,6 +266,7 @@ func Build(p Policy, c Context) ([]Rule, error) {
 	add("拦截明文 DNS/DoT", V4, wBlockDNS, Block, ports(53, 853))
 
 	if p.Kind != Basic {
+		add("fake-ip 不经 TUN 拒绝", V4, wFakeIP, Block, prefixes([]netip.Prefix{FakeIP}))
 		add("局域网", V4, wLAN, Permit, prefixes(LAN))
 		add("DHCP", V4, wLAN, Permit, []Cond{{Field: FieldProtocol, Proto: ProtoUDP}, {Field: FieldLocalPort, Port: 68}}, ports(67))
 
@@ -300,6 +306,7 @@ func Build(p Policy, c Context) ([]Rule, error) {
 // buildGame 生成游戏模式规则：没有兜底拦截，游戏与加速器可以走任何网卡；系统 DNS 不拦（加速器可能要用）。
 // 回环（权重 13）高于一切拦截，界面与本机工具不受影响
 func buildGame(p Policy, c Context, add func(string, Family, uint8, Action, ...[]Cond)) {
+	add("fake-ip 不经 TUN 拒绝", V4, wFakeIP, Block, prefixes([]netip.Prefix{FakeIP}))
 	add("局域网", V4, wLAN, Permit, prefixes(LAN))
 	add("DHCP", V4, wLAN, Permit, []Cond{{Field: FieldProtocol, Proto: ProtoUDP}, {Field: FieldLocalPort, Port: 68}}, ports(67))
 	add("内核与服务", V4, wSelf, Permit, apps(c.CoreExe, c.ServiceExe))

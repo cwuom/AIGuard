@@ -15,7 +15,12 @@ import (
 
 const subscriptionUA = "clash.meta mihomo/1.19 AIGuard-Windows"
 
-var fakeIPRange = netip.MustParsePrefix("198.18.0.0/15")
+// 内核解析出的 fake-ip 不是真实服务器地址；198.18/15 是 1.1.3 之前的旧网段
+var fakeIPRanges = []netip.Prefix{netip.MustParsePrefix(core.FakeIPCIDR), netip.MustParsePrefix("198.18.0.0/15")}
+
+func isFakeIP(ip netip.Addr) bool {
+	return slices.ContainsFunc(fakeIPRanges, func(p netip.Prefix) bool { return p.Contains(ip) })
+}
 
 func (g *Guardian) refreshAllowList(ctx context.Context) {
 	data, err := os.ReadFile(g.options.Paths.ProviderFile)
@@ -44,7 +49,7 @@ func (g *Guardian) refreshAllowList(ctx context.Context) {
 			})
 			for _, list := range lists {
 				for _, raw := range list {
-					if ip, err := netip.ParseAddr(raw); err == nil && ip.Is4() && !fakeIPRange.Contains(ip) {
+					if ip, err := netip.ParseAddr(raw); err == nil && ip.Is4() && !isFakeIP(ip) {
 						seen[ip] = true
 					}
 				}

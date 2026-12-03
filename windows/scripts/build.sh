@@ -3,7 +3,7 @@
 # 先运行 scripts/fetch-core.sh（规则库）与 windows/scripts/fetch-core.sh（Windows 内核）
 set -euo pipefail
 
-VERSION="1.1.2"
+VERSION="1.1.3"
 ROOT="${0:A:h:h:h}"
 WIN="$ROOT/windows"
 OUT="$ROOT/build"
