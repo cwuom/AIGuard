@@ -3,6 +3,7 @@ package com.aiguard.daemon
 import android.system.OsConstants
 import com.aiguard.core.AIGuardJson
 import com.aiguard.core.CoreRuntime
+import com.aiguard.core.Ipv6Targets
 import com.aiguard.core.ProcessMatch
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
@@ -48,6 +49,13 @@ object NetInspector {
         return Regex("""\bdev (\S+)""").find(r.out)?.groupValues?.get(1)
     }
 
+    /** 各网卡是否只属于受限网络（IMS 等），没有蜂窝网卡时不必查 */
+    fun networkRestrictions(list: List<Iface>): Map<String, Boolean> {
+        if (list.none { Ipv6Targets.isCellular(it.name) }) return emptyMap()
+        val r = Shell.run("/system/bin/ip", "-4", "rule", "show", timeoutMs = 3000)
+        return if (r.ok) Ipv6Targets.parseRestricted(r.out) else emptyMap()
+    }
+
     /** 其他 TUN（VPN App、别的代理模块）会抢路由 */
     fun foreignTuns(list: List<Iface>): List<String> =
         list.map { it.name }.filter { it != CoreRuntime.TUN_DEVICE && (it.startsWith("tun") || File("/sys/class/net/$it/tun_flags").exists()) }
@@ -62,35 +70,57 @@ object Ipv6Probe {
 }
 
 /**
- * 关闭 Wi-Fi/有线网卡的 IPv6（sysctl disable_ipv6），关闭守护时按备份恢复。
- * 蜂窝网卡不动：纯 IPv6 网络靠 464XLAT 上 IPv4，关掉会整机断网；这类网卡的 IPv6 只靠防火墙拒绝
+ * 关闭真实网卡的 IPv6（sysctl disable_ipv6），关闭守护时按备份恢复。哪些网卡能关由 [Ipv6Targets] 判断；
+ * 系统重连 Wi-Fi 时会把 IPv6 重新打开，所以由健康检查每秒调用 [enforce]（只读几个 /proc 文件）
  */
 class Ipv6Switch(private val backupFile: File) {
+    data class Result(val failed: List<String>, val skipped: Map<String, Ipv6Targets.Decision>)
+
     private val serializer = MapSerializer(String.serializer(), String.serializer())
     private var backup: MutableMap<String, String> = runCatching {
         AIGuardJson.decodeFromString(serializer, backupFile.readText()).toMutableMap()
     }.getOrDefault(mutableMapOf())
 
-    val disabledCount: Int get() = backup.size
-
-    private fun target(name: String) = listOf("wlan", "eth", "usb", "rndis").any { name.startsWith(it) }
+    val disabledCount: Int @Synchronized get() = backup.size
 
     private fun conf(name: String) = File("/proc/sys/net/ipv6/conf/$name/disable_ipv6")
 
-    /** 返回无法修改的网卡 */
-    fun disableAll(ifaces: List<String>): List<String> {
+    /** restricted 见 [Ipv6Targets.parseRestricted] */
+    @Synchronized
+    fun enforce(ifaces: List<Ipv6Targets.Iface>, restricted: Map<String, Boolean>): Result {
         val failed = mutableListOf<String>()
-        for (name in ifaces.filter(::target)) {
-            val f = conf(name)
-            val cur = runCatching { f.readText().trim() }.getOrNull() ?: continue
-            if (cur == "1") continue
-            backup.putIfAbsent(name, cur)
-            save()
-            if (runCatching { f.writeText("1") }.isFailure) failed.add(name)
+        val skipped = linkedMapOf<String, Ipv6Targets.Decision>()
+        for (iface in ifaces) {
+            val decision = Ipv6Targets.decide(iface, ifaces, restricted)
+            when (decision) {
+                Ipv6Targets.Decision.IGNORE -> {}
+                Ipv6Targets.Decision.DISABLE -> if (!disable(iface.name)) failed.add(iface.name)
+                else -> {
+                    skipped[iface.name] = decision
+                    // 网卡被复用给纯 IPv6 或 IMS 网络了：先前关掉的要立刻恢复，否则断网或打不了电话
+                    restore(iface.name)
+                }
+            }
         }
-        return failed
+        return Result(failed, skipped)
     }
 
+    private fun disable(name: String): Boolean {
+        val f = conf(name)
+        val cur = runCatching { f.readText().trim() }.getOrNull() ?: return true
+        if (cur == "1") return true
+        backup.putIfAbsent(name, cur)
+        save()
+        return runCatching { f.writeText("1") }.isSuccess
+    }
+
+    private fun restore(name: String) {
+        val value = backup.remove(name) ?: return
+        runCatching { conf(name).takeIf { it.exists() }?.writeText(value) }
+        save()
+    }
+
+    @Synchronized
     fun restoreAll() {
         for ((name, value) in backup) runCatching { conf(name).takeIf { it.exists() }?.writeText(value) }
         backup.clear()

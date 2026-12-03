@@ -162,7 +162,7 @@ fun SettingsScreen(vm: GuardViewModel, contentPadding: PaddingValues, onShowEven
             SectionCard(title = "防泄漏") {
                 SwitchRow("禁止绕过 TUN", s.leakGuard, { on -> vm.updateSettings { it.copy(leakGuard = on) } }, "普通 App 只能经 TUN 出站；IPv6 与明文 DNS 封锁始终生效")
                 SwitchRow("直连模式只放行大陆", s.directOnlyMainland, { on -> vm.updateSettings { it.copy(directOnlyMainland = on) } }, "名单之外的 AI 服务也无法直连")
-                SwitchRow("关闭 Wi-Fi 的 IPv6", s.disableSystemIPv6, { on -> vm.updateSettings { it.copy(disableSystemIPv6 = on) } }, "蜂窝网卡保留 IPv6（464XLAT 需要），只靠防火墙封锁")
+                SwitchRow("关闭网卡的 IPv6", s.disableSystemIPv6, { on -> vm.updateSettings { it.copy(disableSystemIPv6 = on) } }, "Wi-Fi 与蜂窝都关，网页无法经 WebRTC 读到公网 IPv6；纯 IPv6 蜂窝网络和 VoLTE 网卡保留，只靠防火墙封锁")
                 SwitchRow("关闭系统「私人 DNS」", s.lockPrivateDns, { on -> vm.updateSettings { it.copy(lockPrivateDns = on) } }, "DoT 会绕过内核的 DNS 劫持；关闭守护时恢复原设置")
             }
         }

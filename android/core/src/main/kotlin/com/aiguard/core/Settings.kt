@@ -121,7 +121,7 @@ data class GuardSettings(
     val leakGuard: Boolean = true,
     /** 直连模式只放行大陆域名/IP，其余全部拒绝：名单外的 AI 服务也无法直连 */
     val directOnlyMainland: Boolean = true,
-    /** 守护开启时关闭 Wi-Fi/有线网卡的 IPv6（蜂窝网卡保留给 464XLAT），关闭守护时恢复 */
+    /** 守护开启时关闭 Wi-Fi/有线/蜂窝网卡的 IPv6（纯 IPv6 蜂窝网络和 IMS 除外，见 Ipv6Targets），关闭守护时恢复 */
     val disableSystemIPv6: Boolean = true,
     /** 守护开启时关闭系统「私人 DNS」（DoT 会绕过 TUN 的 DNS 劫持），关闭守护时恢复 */
     val lockPrivateDns: Boolean = true,

@@ -21,6 +21,7 @@ import com.aiguard.core.GuardSettings
 import com.aiguard.core.GuardStatus
 import com.aiguard.core.IpcRequest
 import com.aiguard.core.IpcResponse
+import com.aiguard.core.Ipv6Targets
 import com.aiguard.core.LatencySample
 import com.aiguard.core.MihomoApi
 import com.aiguard.core.MihomoConfigBuilder
@@ -143,6 +144,7 @@ class Guardian(private val selfPackage: String, private val version: String) {
     private var epoch = 0
     private var hookWarningShown = false
     private var ipv6Blocked: Boolean? = null
+    private var ipv6IssueKey: String? = null
     private var lastIPv6Check: Long? = null
     private var lastSlowWork: Long? = null
     private var lastSubscriptionCheck: Long? = null
@@ -504,25 +506,49 @@ class Guardian(private val selfPackage: String, private val version: String) {
             appliedGates[GroupName.GATE_AI] == "REJECT" && appliedGates[GroupName.GATE_MAIN] == "REJECT"
     }
 
-    /** 守护开启时关闭 Wi-Fi IPv6、关闭私人 DNS；关闭时恢复（settings 命令较慢，放到 IO 线程） */
+    /** 守护开启时关闭网卡 IPv6、关闭私人 DNS；关闭时恢复（settings 命令较慢，放到 IO 线程） */
     private suspend fun syncSystemNetwork() {
         val enabled = settings.enabled
-        val v6 = settings.disableSystemIPv6
         val dns = settings.lockPrivateDns
-        val ifaces = NetInspector.interfaces().map { it.name }
-        val (failed, dnsChanged) = withContext(Dispatchers.IO) {
-            val failed = if (enabled && v6) ipv6Switch.disableAll(ifaces) else {
-                ipv6Switch.restoreAll()
-                emptyList()
-            }
-            val changed = if (enabled && dns) privateDns.lock() else {
+        if (enabled && settings.disableSystemIPv6) enforceIpv6(NetInspector.interfaces()) else {
+            withContext(Dispatchers.IO) { ipv6Switch.restoreAll() }
+            ipv6IssueKey = null
+        }
+        val dnsChanged = withContext(Dispatchers.IO) {
+            if (enabled && dns) privateDns.lock() else {
                 privateDns.restore()
                 false
             }
-            failed to changed
         }
-        if (failed.isNotEmpty()) log(EventLevel.WARNING, "以下网卡的 IPv6 无法关闭，仅靠防火墙封锁：${failed.joinToString("、")}")
         if (dnsChanged) log(EventLevel.INFO, "已关闭系统「私人 DNS」，DNS 全部交给内核解析（关闭守护时恢复）")
+    }
+
+    /**
+     * 网卡上的公网 IPv6 地址会被 WebRTC 交给网页，所以除了防火墙封锁，还要把它从网卡上拿掉。
+     * 系统重连网络会把 IPv6 重新打开，蜂窝网卡还会在双栈、纯 IPv6、IMS 网络之间复用，由健康检查每秒核对
+     */
+    private suspend fun enforceIpv6(ifaces: List<NetInspector.Iface>) {
+        val result = withContext(Dispatchers.IO) {
+            ipv6Switch.enforce(ifaces.map { Ipv6Targets.Iface(it.name, it.ipv4.isNotEmpty()) }, NetInspector.networkRestrictions(ifaces))
+        }
+        // 挂起期间用户可能关掉了守护或这个开关，那次恢复可能排在本次关闭之前，要再恢复一次
+        if (!settings.enabled || !settings.disableSystemIPv6) {
+            withContext(Dispatchers.IO) { ipv6Switch.restoreAll() }
+            return
+        }
+        val ipv6Only = result.skipped.filterValues { it == Ipv6Targets.Decision.SKIP_IPV6_ONLY }.keys
+        // 同样的问题只提示一次；IMS 和刚接入、还没登记网络的蜂窝网卡属于正常情况，不提示
+        val key = "${result.failed}|$ipv6Only"
+        if (key == ipv6IssueKey) return
+        ipv6IssueKey = key
+        if (result.failed.isNotEmpty()) log(EventLevel.WARNING, "以下网卡的 IPv6 无法关闭，仅靠防火墙封锁：${result.failed.joinToString("、")}")
+        if (ipv6Only.isNotEmpty()) {
+            log(
+                EventLevel.WARNING,
+                "蜂窝网络（${ipv6Only.joinToString("、")}）是纯 IPv6，要靠它上 IPv4，不能关闭 IPv6：IPv6 出站仍被防火墙拒绝，" +
+                    "但网页可能经 WebRTC 读到本机的公网 IPv6 地址。介意的话请改用 Wi-Fi",
+            )
+        }
     }
 
     // endregion
@@ -577,6 +603,8 @@ class Guardian(private val selfPackage: String, private val version: String) {
         val coreUp = core.isRunning && apiFailures < 2
         tunUp = coreUp && tunInterface != null && routeIface == tunInterface
         engine.handle(FuseSignal.Health(coreUp, tunUp), mono())
+
+        if (settings.enabled && settings.disableSystemIPv6) enforceIpv6(ifaces)
 
         val fp = NetInspector.fingerprint(ifaces)
         if (lastFingerprint != null && fp != lastFingerprint) {

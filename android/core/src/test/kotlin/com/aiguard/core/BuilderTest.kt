@@ -25,6 +25,24 @@ class ConfigBuilderTest {
     }
 
     @Test
+    fun udpAndWebRTCNeverGoDirectInProxyMode() {
+        // 回归：智能分流下发往大陆 STUN 服务器（如 stun.miwifi.com）的 UDP 曾经直连，WebRTC 测试能看到本机真实 IP
+        val rules = MihomoConfigBuilder.rules(GuardSettings(customDirectDomains = listOf("corp.example.com")).sanitized(), ProxyMode.PROXY)
+        val ai = rules.indexOf("DOMAIN-SUFFIX,claude.ai,${GroupName.GATE_AI}")
+        val userDirect = rules.indexOf("DOMAIN-SUFFIX,corp.example.com,${GroupName.GATE_DIRECT}")
+        val udp = rules.indexOf("NETWORK,UDP,${GroupName.GATE_MAIN}")
+        val stun = rules.indexOf("DST-PORT,3478/3479/5349/5350/19302-19309,${GroupName.GATE_MAIN}")
+        val firstDirect = rules.indexOfFirst { GroupName.GATE_CN in it || it.startsWith("MATCH") }
+        assertTrue(ai in 0 until udp && userDirect in 0 until udp && udp < firstDirect && stun in 0 until firstDirect)
+        // QUIC 不分大陆与境外一律拒绝，回落 TCP
+        assertTrue(rules.contains("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT"))
+        assertFalse(rules.any { "NOT,((RULE-SET,cn-site))" in it })
+        // 私有地址的 UDP（局域网投屏、mDNS）仍然直连
+        assertTrue(rules.indexOf("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve") in 0 until udp)
+        assertFalse(MihomoConfigBuilder.rules(GuardSettings(), ProxyMode.DIRECT).any { it.startsWith("NETWORK,UDP") })
+    }
+
+    @Test
     fun directModeRejectsAIAndOnlyAllowsMainland() {
         val rules = MihomoConfigBuilder.rules(GuardSettings(), ProxyMode.DIRECT)
         assertTrue(rules.contains("DOMAIN-SUFFIX,claude.ai,REJECT"))
@@ -311,6 +329,40 @@ class FirewallBuilderTest {
             assertEquals("-A AIGUARD_DNS -m owner --uid-owner 0 -j RETURN", nat.first())
             assertTrue(nat.contains("-A AIGUARD_DNS -p udp --dport 53 -j REDIRECT --to-ports ${Ports.DNS}"))
         }
+    }
+
+    @Test
+    fun hotspotForwardIntoTunIsAccepted() {
+        // 回归：Android 的 tetherctrl_FORWARD 末尾 DROP，不放行进出 TUN 的转发，热点设备就完全断网
+        for (p in listOf(FirewallPolicy.LeakGuard(tun), FirewallPolicy.Basic(tun), FirewallPolicy.Whitelist(tun, true, emptyList()))) {
+            val r = rules(FirewallBuilder.forward4(p))
+            assertEquals(listOf("-A AIGUARD_FWD -o aiguard -j ACCEPT", "-A AIGUARD_FWD -i aiguard -j ACCEPT"), r.take(2))
+        }
+        assertFalse("关闭防泄漏层时不额外拦截转发", rules(FirewallBuilder.forward4(FirewallPolicy.Basic(tun))).any { "REJECT" in it })
+        assertEquals(null, FirewallBuilder.forward4(FirewallPolicy.None))
+    }
+
+    @Test
+    fun forwardBypassingTunIsRejected() {
+        val leak = rules(FirewallBuilder.forward4(FirewallPolicy.LeakGuard(tun)))
+        assertEquals("-A AIGUARD_FWD -j REJECT", leak.last())
+        assertTrue(leak.contains("-A AIGUARD_FWD -d 192.168.0.0/16 -j RETURN"))
+        for (p in listOf(FirewallPolicy.Lockdown, FirewallPolicy.Whitelist(tun, allowTun = false, allow = listOf("203.0.113.7")))) {
+            val r = rules(FirewallBuilder.forward4(p))
+            assertFalse("熔断且闸门未确认时热点也不能进 TUN", r.any { "aiguard" in it })
+            assertEquals("-A AIGUARD_FWD -j REJECT", r.last())
+        }
+        assertEquals(FirewallBuilder.forward4(FirewallPolicy.Lockdown), FirewallBuilder.forward4(FirewallPolicy.LeakGuard("x -j ACCEPT")))
+    }
+
+    @Test
+    fun hotspotIPv6ForwardIsRejected() {
+        for (p in listOf(FirewallPolicy.LeakGuard(tun), FirewallPolicy.Basic(tun), FirewallPolicy.Lockdown, FirewallPolicy.Whitelist(tun, true, emptyList()))) {
+            val text = FirewallBuilder.forward6(p)!!
+            assertTrue(text.contains(":AIGUARD_FWD6 - [0:0]"))
+            assertEquals("-A AIGUARD_FWD6 -j REJECT", rules(text).last())
+        }
+        assertEquals(null, FirewallBuilder.forward6(FirewallPolicy.None))
     }
 
     @Test

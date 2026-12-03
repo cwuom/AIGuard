@@ -224,6 +224,11 @@ object MihomoConfigBuilder {
         return y.text
     }
 
+    const val QUIC_REJECT = "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT"
+
+    /** STUN/TURN 标准端口（含 TLS）与 Google STUN 端口：TCP 的 TURN 也能拿到本机出口 IP */
+    const val WEBRTC_PORTS = "3478/3479/5349/5350/19302-19309"
+
     fun rules(s: GuardSettings, mode: ProxyMode, captive: Boolean = false): List<String> {
         val r = mutableListOf<String>()
         for (cidr in privateCIDRs) r.add("IP-CIDR,$cidr,DIRECT,no-resolve")
@@ -232,13 +237,19 @@ object MihomoConfigBuilder {
 
         val aiTarget = if (mode == ProxyMode.PROXY) GroupName.GATE_AI else "REJECT"
         if (mode == ProxyMode.PROXY) {
-            // 境外 QUIC 经代理不稳定，拒绝后浏览器会立即回落 TCP
-            r.add("AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((RULE-SET,cn-site)))),REJECT")
+            // QUIC 一律拒绝：境外 QUIC 经代理不稳定，大陆 QUIC 也可能是 WebRTC 的 TURN；浏览器会立即回落 TCP
+            r.add(QUIC_REJECT)
         }
         for (line in AIRuleCatalog.ruleLines(s.disabledAICategories, s.customAIDomains)) {
             r.add(if (line.startsWith("IP-CIDR")) "$line,$aiTarget,no-resolve" else "$line,$aiTarget")
         }
         for (d in s.customDirectDomains) r.add("DOMAIN-SUFFIX,$d,${GroupName.GATE_DIRECT}")
+        if (mode == ProxyMode.PROXY) {
+            // WebRTC 防泄漏：网页可以让浏览器向大陆的 STUN/TURN 服务器发 UDP，直连就会把本机真实 IP 回报给网页。
+            // 所以大陆名单之前，剩下的 UDP 和 STUN/TURN 端口全部走主闸门（代理；熔断时拒绝），绝不直连
+            r.add("NETWORK,UDP,${GroupName.GATE_MAIN}")
+            r.add("DST-PORT,$WEBRTC_PORTS,${GroupName.GATE_MAIN}")
+        }
 
         when {
             mode == ProxyMode.DIRECT && s.directOnlyMainland && !captive -> {

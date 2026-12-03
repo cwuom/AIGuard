@@ -20,6 +20,11 @@ for t in iptables ip6tables; do
     /system/bin/$t -w -F $c 2>/dev/null; /system/bin/$t -w -X $c 2>/dev/null
   done
 done
+for t in iptables ip6tables; do
+  c=AIGUARD_FWD; [ "$t" = ip6tables ] && c=AIGUARD_FWD6
+  while /system/bin/$t -w -D FORWARD -j $c 2>/dev/null; do :; done
+  /system/bin/$t -w -F $c 2>/dev/null; /system/bin/$t -w -X $c 2>/dev/null
+done
 while /system/bin/iptables -w -t nat -D OUTPUT -j AIGUARD_DNS 2>/dev/null; do :; done
 /system/bin/iptables -w -t nat -F AIGUARD_DNS 2>/dev/null; /system/bin/iptables -w -t nat -X AIGUARD_DNS 2>/dev/null
 /system/bin/iptables -w -F AIGUARD_CN 2>/dev/null; /system/bin/iptables -w -X AIGUARD_CN 2>/dev/null

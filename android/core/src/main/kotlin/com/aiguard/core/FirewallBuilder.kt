@@ -45,6 +45,8 @@ object FirewallBuilder {
     const val CN_CHAIN = "AIGUARD_CN"
     const val CHAIN6 = "AIGUARD_OUT6"
     const val DNS_CHAIN = "AIGUARD_DNS"
+    const val FWD_CHAIN = "AIGUARD_FWD"
+    const val FWD_CHAIN6 = "AIGUARD_FWD6"
 
     /** 基带（VoLTE/IMS、短信）与 464XLAT 的 uid：运营商流量不是 AI 服务，拦了会打不了电话或断网 */
     const val AID_RADIO = 1001
@@ -68,20 +70,10 @@ object FirewallBuilder {
         add("-o lo -p tcp -m multiport --dports $probes -j REJECT --reject-with tcp-reset")
         add("-o lo -j RETURN")
 
-        val tun = when (policy) {
-            is FirewallPolicy.LeakGuard -> policy.tun
-            is FirewallPolicy.Basic -> policy.tun
-            is FirewallPolicy.Whitelist -> policy.tun
-            else -> null
-        }
+        val tun = tunOf(policy)
         // 接口名不合法时宁可按全部断网处理，也不能拼出一条放行所有接口的规则
         if (tun != null && !isValidInterface(tun)) return filter4(FirewallPolicy.Lockdown, ctx)
-        val passTun = when (policy) {
-            is FirewallPolicy.Whitelist -> policy.allowTun
-            is FirewallPolicy.LeakGuard, is FirewallPolicy.Basic -> true
-            else -> false
-        }
-        if (passTun) add("-o $tun -j RETURN")
+        if (passesTun(policy)) add("-o $tun -j RETURN")
 
         // DNS 防泄漏：普通进程的 53 端口已在 nat 表重定向到内核；root 只能发往内核的引导 DNS 与局域网（酒店 DHCP DNS）
         val rootDnsTargets = ctx.bootstrapDNS.filter(::isIPv4).map { "$it/32" } + lan
@@ -113,6 +105,51 @@ object FirewallBuilder {
             }
         }
         return restore("filter", listOf(CHAIN), r)
+    }
+
+    private fun tunOf(policy: FirewallPolicy): String? = when (policy) {
+        is FirewallPolicy.LeakGuard -> policy.tun
+        is FirewallPolicy.Basic -> policy.tun
+        is FirewallPolicy.Whitelist -> policy.tun
+        else -> null
+    }
+
+    private fun passesTun(policy: FirewallPolicy): Boolean = when (policy) {
+        is FirewallPolicy.Whitelist -> policy.allowTun
+        is FirewallPolicy.LeakGuard, is FirewallPolicy.Basic -> true
+        else -> false
+    }
+
+    /**
+     * FORWARD：热点/USB 共享客户端的流量。内核 auto-route 把非本机发出的流量也路由进 TUN，
+     * 但 Android 的 tetherctrl_FORWARD 只放行「共享网卡 → 上游网卡」、末尾 DROP，不在这里放行 TUN 热点设备就完全断网。
+     * 防泄漏开启时，没进 TUN 直接转发到上游的流量（会带着本机大陆 IP 出去）一律拒绝
+     */
+    fun forward4(policy: FirewallPolicy): String? {
+        if (policy == FirewallPolicy.None) return null
+        val tun = tunOf(policy)
+        if (tun != null && !isValidInterface(tun)) return forward4(FirewallPolicy.Lockdown)
+        val r = mutableListOf<String>()
+        fun add(rule: String) = r.add("-A $FWD_CHAIN $rule")
+        if (passesTun(policy)) {
+            add("-o $tun -j ACCEPT")
+            add("-i $tun -j ACCEPT")
+        }
+        if (policy !is FirewallPolicy.Basic) {
+            for (dst in lan) add("-d $dst -j RETURN")
+            add("-p tcp -j REJECT --reject-with tcp-reset")
+            add("-j REJECT")
+        }
+        return restore("filter", listOf(FWD_CHAIN), r)
+    }
+
+    /** IPv6 转发：TUN 不接 IPv6，热点设备的 IPv6 只会直连上游，全部拒绝让它回落 IPv4 */
+    fun forward6(policy: FirewallPolicy): String? {
+        if (policy == FirewallPolicy.None) return null
+        return restore(
+            "filter", listOf(FWD_CHAIN6),
+            listOf("-A $FWD_CHAIN6 -p tcp -j REJECT --reject-with tcp-reset", "-A $FWD_CHAIN6 -j REJECT"),
+        )
     }
 
     /** 大陆 IPv4 段链只在规则库变化时重建，避免每次切换策略都重写几千条规则 */

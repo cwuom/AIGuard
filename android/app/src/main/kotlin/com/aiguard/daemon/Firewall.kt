@@ -6,7 +6,7 @@ import com.aiguard.core.FirewallPolicy
 import java.io.File
 
 /**
- * 执行 iptables 规则。主链挂在 OUTPUT 第一条，策略切换用 iptables-restore 原子提交；
+ * 执行 iptables 规则。主链挂在 OUTPUT 第一条、转发链挂在 FORWARD 第一条，策略切换用 iptables-restore 原子提交；
  * 大陆 IP 链只在规则库变化时重建。netd 重启会清空 OUTPUT，所以要定期核对挂载点
  */
 class Firewall(private val cnFile: File) {
@@ -20,12 +20,14 @@ class Firewall(private val cnFile: File) {
     private val applied = HashMap<String, String>()
     private var cnLoadedSize = -1L
 
-    private data class Hook(val bin: String, val restore: String, val table: String, val chain: String)
+    private data class Hook(val bin: String, val restore: String, val table: String, val chain: String, val parent: String = "OUTPUT")
 
     private val hooks = listOf(
         Hook(IPTABLES, IPTABLES_RESTORE, "filter", FirewallBuilder.CHAIN),
         Hook(IP6TABLES, IP6TABLES_RESTORE, "filter", FirewallBuilder.CHAIN6),
         Hook(IPTABLES, IPTABLES_RESTORE, "nat", FirewallBuilder.DNS_CHAIN),
+        Hook(IPTABLES, IPTABLES_RESTORE, "filter", FirewallBuilder.FWD_CHAIN, "FORWARD"),
+        Hook(IP6TABLES, IP6TABLES_RESTORE, "filter", FirewallBuilder.FWD_CHAIN6, "FORWARD"),
     )
 
     /** 返回 false 表示有规则没能加载（此时只剩内核闸门一层） */
@@ -40,11 +42,13 @@ class Firewall(private val cnFile: File) {
             hooks[0] to FirewallBuilder.filter4(policy, context),
             hooks[1] to FirewallBuilder.filter6(policy),
             hooks[2] to FirewallBuilder.nat4(policy, context),
+            hooks[3] to FirewallBuilder.forward4(policy),
+            hooks[4] to FirewallBuilder.forward6(policy),
         )
         var changed = force || current == FirewallPolicy.None
         for ((hook, text) in texts) {
             text ?: continue
-            val key = "${hook.bin}:${hook.table}"
+            val key = "${hook.bin}:${hook.table}:${hook.chain}"
             if (!force && applied[key] == text) continue
             changed = true
             val r = Shell.run(listOf(hook.restore, "-w", "--noflush"), stdin = text)
@@ -60,7 +64,7 @@ class Firewall(private val cnFile: File) {
         return errors.isEmpty()
     }
 
-    /** 核对主链仍挂在 OUTPUT 第一条（netd 重启或其他防火墙软件会改动），被挪走就重新挂上。返回问题描述 */
+    /** 核对各链仍挂在 OUTPUT/FORWARD 第一条（netd 重启或其他防火墙软件会改动），被挪走就重新挂上。返回问题描述 */
     fun verify(): String? {
         if (current == FirewallPolicy.None) return null
         val broken = hooks.filter { !hookOnTop(it) }
@@ -100,16 +104,16 @@ class Firewall(private val cnFile: File) {
     private fun chainExists(chain: String): Boolean = Shell.run(IPTABLES, "-w", "-S", chain, "1").ok
 
     private fun hookOnTop(hook: Hook): Boolean {
-        val r = Shell.run(hook.bin, "-w", "-t", hook.table, "-S", "OUTPUT")
+        val r = Shell.run(hook.bin, "-w", "-t", hook.table, "-S", hook.parent)
         if (!r.ok) return false
-        val first = r.out.lines().firstOrNull { it.startsWith("-A OUTPUT") }
-        return first == "-A OUTPUT -j ${hook.chain}"
+        val first = r.out.lines().firstOrNull { it.startsWith("-A ${hook.parent} ") }
+        return first == "-A ${hook.parent} -j ${hook.chain}"
     }
 
     private fun ensureHook(hook: Hook): Boolean {
         if (hookOnTop(hook)) return true
         unhook(hook)
-        return Shell.run(hook.bin, "-w", "-t", hook.table, "-I", "OUTPUT", "1", "-j", hook.chain).ok
+        return Shell.run(hook.bin, "-w", "-t", hook.table, "-I", hook.parent, "1", "-j", hook.chain).ok
     }
 
     /** 删掉所有挂载点（可能被重复挂过），最多删 5 次防止死循环 */
@@ -117,7 +121,7 @@ class Firewall(private val cnFile: File) {
         var attempts = 0
         while (attempts < 5) {
             attempts++
-            if (!Shell.run(hook.bin, "-w", "-t", hook.table, "-D", "OUTPUT", "-j", hook.chain).ok) break
+            if (!Shell.run(hook.bin, "-w", "-t", hook.table, "-D", hook.parent, "-j", hook.chain).ok) break
         }
     }
 
