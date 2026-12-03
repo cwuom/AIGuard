@@ -46,6 +46,27 @@ func TestAIRulesComeBeforeMainlandDirectRules(t *testing.T) {
 	}
 }
 
+// 回归：智能分流下发往大陆 STUN 服务器（如 stun.miwifi.com）的 UDP 曾经直连，WebRTC 测试能看到本机真实 IP
+func TestUDPAndWebRTCNeverGoDirectInProxyMode(t *testing.T) {
+	s := DefaultSettings()
+	s.CustomDirectDomains = []string{"corp.example.com"}
+	rules := MihomoRules(s, ModeProxy, false)
+	ai := slices.Index(rules, "DOMAIN-SUFFIX,claude.ai,"+GroupGateAI)
+	userDirect := slices.Index(rules, "DOMAIN-SUFFIX,corp.example.com,"+GroupGateDirect)
+	udp := slices.Index(rules, "NETWORK,UDP,"+GroupGateMain)
+	stun := slices.Index(rules, "DST-PORT,3478/3479/5349/5350/19302-19309,"+GroupGateMain)
+	firstDirect := slices.IndexFunc(rules, func(r string) bool { return strings.Contains(r, GroupGateCN) || strings.HasPrefix(r, "MATCH") })
+	check(t, ai >= 0 && userDirect >= 0 && ai < udp && userDirect < udp && udp < firstDirect && stun >= 0 && stun < firstDirect, "UDP/STUN rules must sit before the mainland rules")
+	// QUIC 不分大陆与境外一律拒绝，回落 TCP
+	check(t, slices.Contains(rules, "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT"), "QUIC must be rejected")
+	lacks(t, strings.Join(rules, "\n"), "NOT,((RULE-SET,cn-site))")
+	lan := slices.Index(rules, "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve")
+	check(t, lan >= 0 && lan < udp, "LAN UDP stays direct")
+	lacks(t, strings.Join(MihomoRules(s, ModeDirect, false), "\n"), "NETWORK,UDP,")
+	// 游戏模式本来就直连且拒绝 AI，不改
+	lacks(t, strings.Join(GameRules(s, ModeProxy), "\n"), "NETWORK,UDP,")
+}
+
 func TestDirectModeRejectsAIAndOnlyAllowsMainland(t *testing.T) {
 	s := DefaultSettings()
 	rules := MihomoRules(s, ModeDirect, false)
@@ -245,8 +266,8 @@ func TestMihomoYAMLMatchesKotlin(t *testing.T) {
 		adapter string
 		sha256  string
 	}{
-		{"proxy-smart", ModeProxy, RoutingSmart, true, false, "", "6c4ff433136798450d12b9b26385dafddcab04696acfe285cbc8e972cc4e49d1"},
-		{"proxy-global", ModeProxy, RoutingGlobal, true, false, "", "6c4ff433136798450d12b9b26385dafddcab04696acfe285cbc8e972cc4e49d1"},
+		{"proxy-smart", ModeProxy, RoutingSmart, true, false, "", "0b6334805ed262259ba166a60600dda8b0ba941499f83f1ba065bfb8b17ef8ff"},
+		{"proxy-global", ModeProxy, RoutingGlobal, true, false, "", "0b6334805ed262259ba166a60600dda8b0ba941499f83f1ba065bfb8b17ef8ff"},
 		{"direct-sub", ModeDirect, RoutingSmart, true, false, "", "56f6a9e15430a164a716f573d1339ac2358f45b4dacff912440bab4f10c4cadc"},
 		{"direct-no-sub", ModeDirect, RoutingSmart, false, false, "", "9ad22d29bd871c2a915060acb287b1d526f873821d5fe67be00318a4d75af7e2"},
 		{"captive-dhcp", ModeProxy, RoutingSmart, true, true, "wlan0", "6b96a5b473c5170ba19418cde892aec0476971bdd8e162d6e840cb12d847ca50"},

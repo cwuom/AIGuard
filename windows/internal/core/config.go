@@ -233,6 +233,12 @@ func BuildMihomoConfig(raw GuardSettings, rt CoreRuntime, captive bool, captiveI
 	return y.String()
 }
 
+const (
+	QUICReject = "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT"
+	// WebRTCPorts 是 STUN/TURN 标准端口（含 TLS）与 Google STUN 端口：TCP 的 TURN 也能拿到本机出口 IP
+	WebRTCPorts = "3478/3479/5349/5350/19302-19309"
+)
+
 func MihomoRules(s GuardSettings, mode ProxyMode, captive bool) []string {
 	var rules []string
 	for _, cidr := range PrivateCIDRs {
@@ -243,8 +249,8 @@ func MihomoRules(s GuardSettings, mode ProxyMode, captive bool) []string {
 	target := "REJECT"
 	if mode == ModeProxy {
 		target = GroupGateAI
-		// reject foreign QUIC so browsers fall back to TCP
-		rules = append(rules, "AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((RULE-SET,cn-site)))),REJECT")
+		// QUIC 一律拒绝：境外 QUIC 经代理不稳定，大陆 QUIC 也可能是 WebRTC 的 TURN；浏览器会立即回落 TCP
+		rules = append(rules, QUICReject)
 	}
 	for _, line := range AIRuleLines(s.DisabledAICategories, s.CustomAIDomains) {
 		r := line + "," + target
@@ -255,6 +261,11 @@ func MihomoRules(s GuardSettings, mode ProxyMode, captive bool) []string {
 	}
 	for _, d := range s.CustomDirectDomains {
 		rules = append(rules, "DOMAIN-SUFFIX,"+d+","+GroupGateDirect)
+	}
+	if mode == ModeProxy {
+		// WebRTC 防泄漏：网页可以让浏览器向大陆的 STUN/TURN 服务器发 UDP，直连就会把本机真实 IP 回报给网页。
+		// 所以大陆名单之前，剩下的 UDP 和 STUN/TURN 端口全部走主闸门（代理；熔断时拒绝），绝不直连
+		rules = append(rules, "NETWORK,UDP,"+GroupGateMain, "DST-PORT,"+WebRTCPorts+","+GroupGateMain)
 	}
 
 	switch {
