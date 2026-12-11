@@ -78,7 +78,16 @@ data class SubscriptionInfo(
     val nodeCount: Int = 0,
     val usage: SubscriptionUsage? = null,
     val lastError: String? = null,
+    /** 下载这份订阅时用的 User-Agent。机场按 UA 选节点模板，UA 换了旧节点可能已经下线，要立即重新下载 */
+    val userAgent: String? = null,
 ) {
+    /** 超过更新周期，或不是用当前 UA 下载的（含升级前的旧订阅），都要重新下载 */
+    fun needsRefresh(nowMs: Long, updateHours: Int, currentUserAgent: String): Boolean {
+        val updated = lastUpdated ?: return true
+        if (userAgent != currentUserAgent) return true
+        return nowMs - updated > updateHours * 3_600_000L
+    }
+
     /** 订阅链接本身就是凭据，界面和日志只展示脱敏版本 */
     val maskedUrl: String
         get() {

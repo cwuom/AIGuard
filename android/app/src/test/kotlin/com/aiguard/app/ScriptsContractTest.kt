@@ -3,6 +3,7 @@ package com.aiguard.app
 import com.aiguard.core.DaemonPaths
 import com.aiguard.core.FirewallBuilder
 import com.aiguard.daemon.DaemonMain
+import com.aiguard.daemon.Guardian
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -50,5 +51,12 @@ class ScriptsContractTest {
     fun installerOutputMarkersMatchApp() {
         assertTrue(script("install.sh").contains("AIGUARD_INSTALL_OK"))
         assertTrue(script("uninstall.sh").contains("AIGUARD_UNINSTALL_OK"))
+    }
+
+    /** 回归：带 clash.meta 的 UA 会被一些机场下发已下线的旧线路 */
+    @Test
+    fun subscriptionUserAgentAvoidsLegacyClashTemplate() {
+        assertTrue(Guardian.SUBSCRIPTION_UA.contains("clash-verge"))
+        assertTrue(!Guardian.SUBSCRIPTION_UA.lowercase().contains("clash.meta"))
     }
 }

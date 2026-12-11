@@ -926,7 +926,7 @@ class Guardian(private val selfPackage: String, private val version: String) {
                 if (r.code != 200) throw SubscriptionException.http(r.code)
                 val parsed = SubscriptionParser.parse(r.body)
                 val usage = r.headers.entries.firstOrNull { it.key.equals("subscription-userinfo", true) }?.let { SubscriptionUsage.parse(it.value) }
-                val info = SubscriptionInfo(url, SubscriptionParser.profileName(r.headers), wall(), parsed.nodeCount, usage)
+                val info = SubscriptionInfo(url, SubscriptionParser.profileName(r.headers), wall(), parsed.nodeCount, usage, userAgent = SUBSCRIPTION_UA)
                 return parsed to info
             } catch (e: CancellationException) {
                 throw e
@@ -1004,8 +1004,7 @@ class Guardian(private val selfPackage: String, private val version: String) {
 
     private suspend fun autoRefreshSubscription() {
         val sub = settings.subscription ?: return
-        val age = sub.lastUpdated?.let { wall() - it } ?: Long.MAX_VALUE
-        if (age > settings.subscriptionUpdateHours * 3_600_000L) refreshSubscription(manual = false)
+        if (sub.needsRefresh(wall(), settings.subscriptionUpdateHours, SUBSCRIPTION_UA)) refreshSubscription(manual = false)
     }
 
     // endregion
@@ -1211,6 +1210,10 @@ class Guardian(private val selfPackage: String, private val version: String) {
 
     companion object {
         const val PROBE_URL = "http://cp.cloudflare.com/generate_204"
-        const val SUBSCRIPTION_UA = "clash.meta mihomo/1.19 AIGuard-Android"
+        /**
+         * 机场面板按 UA 选订阅模板：带 clash.meta 的 UA 会被一些机场当成旧客户端，下发已下线的旧线路（域名 NXDOMAIN，
+         * 全部节点测速秒失败）。clash-verge 是 mihomo 客户端的通用标识（FlClash 也带它），能拿到当前在用的节点
+         */
+        const val SUBSCRIPTION_UA = "clash-verge mihomo/1.19 AIGuard-Android"
     }
 }

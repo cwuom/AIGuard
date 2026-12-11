@@ -101,6 +101,31 @@ class SubscriptionTest {
         assertEquals("sub.example.com", info.host)
     }
 
+    /** 回归：机场给 clash.meta UA 下发已下线的旧线路，换 UA 后旧订阅必须马上重新下载 */
+    @Test
+    fun subscriptionFetchedWithOldUserAgentIsRefreshedImmediately() {
+        val ua = "clash-verge mihomo/1.19 AIGuard-Android"
+        val now = 1_800_000_000_000L
+        val fresh = SubscriptionInfo(url = "https://sub.example.com/a", lastUpdated = now - 60_000, userAgent = ua)
+        assertFalse(fresh.needsRefresh(now, 12, ua))
+        assertTrue(fresh.needsRefresh(now + 13 * 3_600_000L, 12, ua))
+        assertTrue(fresh.copy(userAgent = "clash.meta mihomo/1.19 AIGuard-Android").needsRefresh(now, 12, ua))
+        // 升级前保存的订阅没有 userAgent 字段：能解码，并且要马上重新下载
+        val legacy = AIGuardJson.decodeFromString(SubscriptionInfo.serializer(),
+            """{"url":"https://sub.example.com/a","nodeCount":3,"lastUpdated":1799999990000}""")
+        assertNull(legacy.userAgent)
+        assertTrue(legacy.needsRefresh(now, 12, ua))
+    }
+
+    /** 回归：节点全部连不上时内核回 504，要得到「0 个可用」而不是「内核没有响应」 */
+    @Test
+    fun groupDelayDistinguishesAllNodesDownFromNoAnswer() {
+        assertEquals(emptyMap<String, Int>(), MihomoApi.parseGroupDelay(504, """{"message":"get delay: all proxies timeout"}"""))
+        assertNull(MihomoApi.parseGroupDelay(404, """{"message":"Resource not found"}"""))
+        assertNull(MihomoApi.parseGroupDelay(200, "not json"))
+        assertEquals(mapOf("JP 01" to 88), MihomoApi.parseGroupDelay(200, """{"JP 01":88,"bad":null}"""))
+    }
+
     @Test
     fun exitTraceParsers() {
         assertEquals(ExitTrace("1.2.3.4", "JP"), ExitTrace.parseCloudflare("fl=1\nip=1.2.3.4\nloc=jp\n"))

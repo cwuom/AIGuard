@@ -137,10 +137,11 @@ class MihomoApi(val baseUrl: String, private val secret: String) {
         return parseProxies(t1, t2)
     }
 
+    /** 节点名 → 延迟（只含成功的节点）；内核没有给出测速结果时返回 null */
     suspend fun groupDelay(name: String, testUrl: String, timeoutMs: Int): Map<String, Int>? {
-        val o = json(url("group", name, "delay", query = mapOf("url" to testUrl, "timeout" to "$timeoutMs")), timeoutMs + 10_000L)
+        val (code, text) = call(url("group", name, "delay", query = mapOf("url" to testUrl, "timeout" to "$timeoutMs")), timeoutMs = timeoutMs + 10_000L)
             ?: return null
-        return o.mapNotNull { (k, v) -> v.int()?.let { k to it } }.toMap()
+        return parseGroupDelay(code, text)
     }
 
     data class Connection(
@@ -182,6 +183,14 @@ class MihomoApi(val baseUrl: String, private val secret: String) {
     }
 
     companion object {
+        /** 内核测完了但一个节点都没通时返回 504（all proxies timeout），这不是内核没响应，结果是空表 */
+        fun parseGroupDelay(code: Int, text: String): Map<String, Int>? {
+            if (code == 504) return emptyMap()
+            if (code != 200) return null
+            val o = runCatching { AIGuardJson.parseToJsonElement(text).obj() }.getOrNull() ?: return null
+            return o.mapNotNull { (k, v) -> v.int()?.let { k to it } }.toMap()
+        }
+
         /** providers 不为 null 却解析不出结构时整体返回空：半份快照会抹掉订阅节点的测速结果 */
         fun parseProxies(proxiesJson: String, providersJson: String?): Map<String, ProxyItem> {
             val map = runCatching { AIGuardJson.parseToJsonElement(proxiesJson).obj()?.get("proxies").obj() }.getOrNull()

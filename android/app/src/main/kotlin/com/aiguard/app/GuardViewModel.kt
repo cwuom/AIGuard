@@ -234,7 +234,17 @@ class GuardViewModel(app: Application) : AndroidViewModel(app) {
         return ok
     }
 
-    suspend fun testGroup(group: String): Map<String, Int>? = api()?.groupDelay(group, TEST_URL, 5000)
+    suspend fun testGroup(group: String): Map<String, Int>? {
+        val result = api()?.groupDelay(group, TEST_URL, 5000)
+        _messages.tryEmit(
+            when {
+                result == null -> "测速失败：内核没有响应"
+                result.isEmpty() -> "全部节点都连不上：节点可能已失效，请到订阅页点「立即更新」后再测速"
+                else -> "测速完成：${result.keys.count { it != GroupName.AUTO }} 个节点可用"
+            },
+        )
+        return result
+    }
 
     suspend fun connections(): MihomoApi.ConnectionsSnapshot? = api()?.connections()
 
