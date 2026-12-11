@@ -282,6 +282,9 @@ const proxyGroup = "节点选择"
 const autoGroup = "自动选择"
 const probeURL = "http://cp.cloudflare.com/generate_204"
 
+// 内核测完了但一个节点都没通：多半是机场换了线路、本地节点已失效
+const allNodesDownMessage = "全部节点都连不上：节点可能已失效，请到订阅页点「立即更新」后再测速"
+
 func (u *UIService) Nodes(ctx context.Context) (*NodesView, error) {
 	api, err := u.controller(ctx)
 	if err != nil {
@@ -337,8 +340,12 @@ func (u *UIService) TestDelays(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if _, ok := api.GroupDelay(ctx, proxyGroup, probeURL, 3000); !ok {
+	delays, ok := api.GroupDelay(ctx, proxyGroup, probeURL, 3000)
+	if !ok {
 		return errors.New("测速失败：内核没有响应")
+	}
+	if len(delays) == 0 {
+		return errors.New(allNodesDownMessage)
 	}
 	return nil
 }

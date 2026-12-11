@@ -294,3 +294,27 @@ func TestConnectionsParseAndRouteKind(t *testing.T) {
 	a.Leaf = "DIRECT-HK 备用"
 	want(t, a.Route(), RouteProxy)
 }
+
+// 回归：机场给 clash.meta UA 下发已下线的旧线路，换 UA 后旧订阅必须马上重新下载
+func TestSubscriptionNeedsRefreshWhenUserAgentChanges(t *testing.T) {
+	const ua = "clash-verge mihomo/1.19 AIGuard-Windows"
+	now := int64(1_800_000_000_000)
+	fresh := SubscriptionInfo{URL: "https://sub.example.com/a", LastUpdated: ptr(now - 60_000), UserAgent: ptr(ua)}
+	want(t, fresh.NeedsRefresh(now, 12, ua), false)
+	want(t, fresh.NeedsRefresh(now+13*3600000, 12, ua), true)
+	old := fresh
+	old.UserAgent = ptr("clash.meta mihomo/1.19 AIGuard-Windows")
+	want(t, old.NeedsRefresh(now, 12, ua), true)
+
+	// 升级前保存的订阅没有 userAgent 字段：能解码，并且要马上重新下载
+	var legacy SubscriptionInfo
+	if err := json.Unmarshal([]byte(`{"url":"https://sub.example.com/a","nodeCount":3,"lastUpdated":1799999990000}`), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	want(t, legacy.UserAgent == nil, true)
+	want(t, legacy.NeedsRefresh(now, 12, ua), true)
+	data, err := json.Marshal(fresh)
+	if err != nil || !strings.Contains(string(data), `"userAgent":"`+ua+`"`) {
+		t.Fatalf("userAgent not persisted: %s %v", data, err)
+	}
+}

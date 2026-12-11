@@ -13,7 +13,9 @@ import (
 	"aiguard/internal/core"
 )
 
-const subscriptionUA = "clash.meta mihomo/1.19 AIGuard-Windows"
+// 机场面板按 UA 选订阅模板：带 clash.meta 的 UA 会被一些机场当成旧客户端，下发已下线的旧线路（域名 NXDOMAIN，
+// 全部节点测速秒失败）。clash-verge 是 mihomo 客户端的通用标识（FlClash 也带它），能拿到当前在用的节点
+const subscriptionUA = "clash-verge mihomo/1.19 AIGuard-Windows"
 
 // 内核解析出的 fake-ip 不是真实服务器地址；198.18/15 是 1.1.3 之前的旧网段
 var fakeIPRanges = []netip.Prefix{netip.MustParsePrefix(core.FakeIPCIDR), netip.MustParsePrefix("198.18.0.0/15")}
@@ -99,7 +101,8 @@ func (g *Guardian) downloadSubscription(ctx context.Context, url string) (core.P
 			if err == nil {
 				return parsed, core.SubscriptionInfo{
 					URL: url, Name: core.ProfileName(result.Headers), LastUpdated: new(g.wall()), NodeCount: parsed.NodeCount,
-					Usage: core.ParseSubscriptionUsage(result.Headers["subscription-userinfo"]),
+					Usage:     core.ParseSubscriptionUsage(result.Headers["subscription-userinfo"]),
+					UserAgent: new(subscriptionUA),
 				}, nil
 			}
 			lastErr = err
@@ -228,7 +231,7 @@ func (g *Guardian) autoRefreshSubscription(ctx context.Context) {
 	defer g.subscriptionIO.Unlock()
 	sub := g.settings.Subscription
 	if sub != nil && g.settings.Enabled && g.active(ctx) &&
-		(sub.LastUpdated == nil || g.wall()-*sub.LastUpdated > int64(g.settings.SubscriptionUpdateHours)*3600000) {
+		sub.NeedsRefresh(g.wall(), g.settings.SubscriptionUpdateHours, subscriptionUA) {
 		g.refreshSubscription(ctx, false)
 	}
 }

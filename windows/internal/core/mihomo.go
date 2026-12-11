@@ -296,9 +296,18 @@ func (a *MihomoApi) Proxies(ctx context.Context) (map[string]ProxyItem, bool) {
 	return ParseProxies(top, &providers)
 }
 
+// GroupDelay 返回 节点名 → 延迟（只含成功的节点）；ok 为 false 表示内核没有给出测速结果
 func (a *MihomoApi) GroupDelay(ctx context.Context, name, testURL string, timeoutMs int) (map[string]int, bool) {
-	o := a.getJSON(ctx, int64(timeoutMs)+10000, delayQuery(testURL, timeoutMs), "group", name, "delay")
-	if o == nil {
+	code, text, ok := a.call(ctx, int64(timeoutMs)+10000, http.MethodGet, nil, delayQuery(testURL, timeoutMs), "group", name, "delay")
+	if !ok {
+		return nil, false
+	}
+	// 内核测完了但一个节点都没通时返回 504（all proxies timeout），这不是内核没响应
+	if code == http.StatusGatewayTimeout {
+		return map[string]int{}, true
+	}
+	o := parseJSONObject(text)
+	if code != http.StatusOK || o == nil {
 		return nil, false
 	}
 	out := make(map[string]int)

@@ -738,7 +738,7 @@ func TestImportSubscriptionReloadAndRollback(t *testing.T) {
 	b.boot()
 	var requestCount atomic.Int32
 	sub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.UserAgent() != "clash.meta mihomo/1.19 AIGuard-Windows" {
+		if r.UserAgent() != subscriptionUA || !strings.Contains(subscriptionUA, "clash-verge") || strings.Contains(subscriptionUA, "clash.meta") {
 			t.Errorf("unexpected UA: %s", r.UserAgent())
 		}
 		w.Header().Set("profile-title", "Test profile")

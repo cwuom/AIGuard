@@ -93,6 +93,16 @@ type SubscriptionInfo struct {
 	NodeCount   int                `json:"nodeCount"`
 	Usage       *SubscriptionUsage `json:"usage,omitempty"`
 	LastError   *string            `json:"lastError,omitempty"`
+	// 下载这份订阅时用的 User-Agent。机场按 UA 选节点模板，UA 换了旧节点可能已经下线，要立即重新下载
+	UserAgent *string `json:"userAgent,omitempty"`
+}
+
+// NeedsRefresh 超过更新周期，或不是用当前 UA 下载的（含升级前的旧订阅），都要重新下载
+func (s SubscriptionInfo) NeedsRefresh(nowMs int64, updateHours int, userAgent string) bool {
+	if s.UserAgent == nil || *s.UserAgent != userAgent || s.LastUpdated == nil {
+		return true
+	}
+	return nowMs-*s.LastUpdated > int64(updateHours)*3600000
 }
 
 func (s *SubscriptionInfo) UnmarshalJSON(data []byte) error {

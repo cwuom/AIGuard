@@ -413,7 +413,10 @@ function renderNodes(force) {
       <div class="page-head"><div><h1 id="h-nodes">节点</h1><p class="lede">单线路：AI 与其他代理流量都走「节点选择」。出口禁区地区的节点会被自动排除。</p></div>
         <div class="toolbar"><button class="btn" data-busy="delay" id="nodes-test">${icon("pulse")}测试延迟</button></div></div>
       <div id="nodes-body"><div class="empty">正在读取节点…</div></div>`;
-    $("#nodes-test", el).addEventListener("click", () => run("delay", async () => { await api("TestDelays"); await loadNodes(); renderNodes(false); }));
+    $("#nodes-test", el).addEventListener("click", () => run("delay", async () => {
+      // 全部失败也要刷新列表，让每个节点显示「超时」
+      try { await api("TestDelays"); } finally { await loadNodes(); renderNodes(false); }
+    }));
     loadNodes().then(() => renderNodes(false));
     renderBusy();
     return;

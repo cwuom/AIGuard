@@ -33,6 +33,10 @@ func TestMihomoAPIRequestsAndFailures(t *testing.T) {
 				t.Errorf("unexpected delay query %v", q)
 			}
 			fmt.Fprint(w, `{"delay":51,"bad":null}`)
+		case "GET /api/group/dead/delay":
+			// mihomo 测完一个节点都没通时的真实响应
+			w.WriteHeader(http.StatusGatewayTimeout)
+			fmt.Fprint(w, `{"message":"get delay: all proxies timeout"}`)
 		case "GET /api/proxies/offline":
 			fmt.Fprint(w, `{"now":"JP 01","all":["JP 01",12],"alive":false}`)
 		case "PUT /api/proxies/group":
@@ -83,6 +87,13 @@ func TestMihomoAPIRequestsAndFailures(t *testing.T) {
 	delays, ok := api.GroupDelay(ctx, "节点 A/B", TestURL, 1234)
 	want(t, ok, true)
 	want(t, delays, map[string]int{"delay": 51})
+	// 回归：节点全部失效时要拿到「0 个可用」，不能当成内核没有响应
+	delays, ok = api.GroupDelay(ctx, "dead", TestURL, 1234)
+	want(t, ok, true)
+	want(t, delays, map[string]int{})
+	delays, ok = api.GroupDelay(ctx, "absent", TestURL, 1234)
+	want(t, ok, false)
+	want(t, delays == nil, true)
 	group, ok := api.Group(ctx, "offline")
 	want(t, ok, true)
 	want(t, group, &GroupInfo{Now: ptr("JP 01"), All: []string{"JP 01"}})
