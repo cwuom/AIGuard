@@ -72,6 +72,8 @@ struct MihomoIntegrationTests {
         let all = await api.proxies()
         #expect(all["🇯🇵 JP 01"]?.tested == true && all["🇯🇵 JP 01"]?.lastDelay != nil, "provider 节点的测速结果没有合并进来")
         #expect(all["🇺🇸 US 01"]?.lastDelay != nil)
+        // 回归：节点全部连不上时内核回 504，要报「0 个可用」而不是「内核没有响应」
+        #expect(await api.groupDelay(GroupName.proxy, url: "http://127.0.0.1:9/generate_204", timeoutMs: 1000) == [:])
 
         // 闸门 REJECT 时普通入站访问失败；放行后恢复
         let plain = ProxiedFetcher(user: "", password: "")

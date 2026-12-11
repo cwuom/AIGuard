@@ -31,6 +31,10 @@ public enum SubscriptionError: Error, LocalizedError, Equatable {
 }
 
 public enum SubscriptionParser {
+    /// 机场面板按 UA 选订阅模板：带 clash.meta 的 UA 会被一些机场当成旧客户端，下发已下线的旧线路（域名 NXDOMAIN，
+    /// 全部节点测速秒失败）。clash-verge 是 mihomo 客户端的通用标识（FlClash 也带它），能拿到当前在用的节点
+    public static let userAgent = "clash-verge mihomo/1.19 AIGuard-macOS"
+
     static let schemes = ["ss://", "ssr://", "vmess://", "vless://", "trojan://", "hysteria://", "hysteria2://",
                           "hy2://", "tuic://", "anytls://", "wireguard://", "wg://", "socks5://", "socks://",
                           "snell://"]

@@ -133,6 +133,28 @@ struct SubscriptionTests {
         let info = SubscriptionInfo(url: "https://sub.example.com/abcdef123456")
         #expect(info.maskedURL == "https://sub.example.com/••••3456")
     }
+
+    /// 回归：机场给 clash.meta UA 下发已下线的旧线路，导致全部节点测速秒失败
+    @Test func userAgentAvoidsLegacyClashTemplate() {
+        let ua = SubscriptionParser.userAgent
+        #expect(ua.contains("clash-verge") && ua.contains("mihomo"))
+        #expect(!ua.lowercased().contains("clash.meta"))
+    }
+
+    @Test func subscriptionFetchedWithOldUserAgentIsRefreshedImmediately() throws {
+        let now = Date()
+        let ua = SubscriptionParser.userAgent
+        let fresh = SubscriptionInfo(url: "https://sub.example.com/a", lastUpdated: now.addingTimeInterval(-60), userAgent: ua)
+        #expect(!fresh.needsRefresh(now: now, updateHours: 12, userAgent: ua))
+        #expect(fresh.needsRefresh(now: now.addingTimeInterval(13 * 3600), updateHours: 12, userAgent: ua))
+        var old = fresh
+        old.userAgent = "clash.meta mihomo/1.19 AIGuard/1.2.4"
+        #expect(old.needsRefresh(now: now, updateHours: 12, userAgent: ua))
+        // 升级前保存的订阅没有 userAgent 字段：能解码，并且要马上重新下载
+        let legacy = try JSONDecoder().decode(SubscriptionInfo.self, from: Data(#"{"url":"https://sub.example.com/a","nodeCount":3,"lastUpdated":0}"#.utf8))
+        #expect(legacy.userAgent == nil)
+        #expect(legacy.needsRefresh(now: Date(timeIntervalSinceReferenceDate: 60), updateHours: 12, userAgent: ua))
+    }
 }
 
 struct TraceAndSettingsTests {

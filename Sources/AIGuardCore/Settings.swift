@@ -67,15 +67,24 @@ public struct SubscriptionInfo: Codable, Sendable, Equatable {
     public var nodeCount: Int
     public var usage: SubscriptionUsage?
     public var lastError: String?
+    /// 下载这份订阅时用的 User-Agent。机场按 UA 选节点模板，UA 换了旧节点可能已经下线，要立即重新下载
+    public var userAgent: String?
 
     public init(url: String, name: String? = nil, lastUpdated: Date? = nil, nodeCount: Int = 0,
-                usage: SubscriptionUsage? = nil, lastError: String? = nil) {
+                usage: SubscriptionUsage? = nil, lastError: String? = nil, userAgent: String? = nil) {
         self.url = url
         self.name = name
         self.lastUpdated = lastUpdated
         self.nodeCount = nodeCount
         self.usage = usage
         self.lastError = lastError
+        self.userAgent = userAgent
+    }
+
+    /// 超过更新周期，或不是用当前 UA 下载的（含升级前的旧订阅），都要重新下载
+    public func needsRefresh(now: Date, updateHours: Int, userAgent current: String) -> Bool {
+        guard userAgent == current, let lastUpdated else { return true }
+        return now.timeIntervalSince(lastUpdated) > Double(updateHours) * 3600
     }
 
     /// 订阅链接本身就是凭据，界面和日志只展示脱敏版本

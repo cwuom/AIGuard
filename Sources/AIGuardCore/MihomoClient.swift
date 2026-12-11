@@ -161,8 +161,10 @@ public final class MihomoAPI: Sendable {
     public func groupDelay(_ name: String, url: String, timeoutMs: Int) async -> [String: Int]? {
         let q = [URLQueryItem(name: "url", value: url), URLQueryItem(name: "timeout", value: String(timeoutMs))]
         guard let (data, code) = try? await request("/group/\(Self.seg(name))/delay", query: q,
-                                                     timeout: TimeInterval(timeoutMs) / 1000 + 10),
-              code == 200, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Int] else { return nil }
+                                                     timeout: TimeInterval(timeoutMs) / 1000 + 10) else { return nil }
+        // 内核测完了但一个节点都没通时返回 504（all proxies timeout），这不是内核没响应
+        if code == 504 { return [:] }
+        guard code == 200, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Int] else { return nil }
         return obj
     }
 

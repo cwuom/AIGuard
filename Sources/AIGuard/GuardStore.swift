@@ -254,9 +254,11 @@ final class GuardStore {
             return
         }
         await loadProxies()
-        if total > 0 {
-            let ok = result.values.filter { $0 > 0 }.count
-            notice = Notice(text: "测速完成：\(ok)/\(total) 个可用", isError: ok == 0)
+        let ok = result.values.filter { $0 > 0 }.count
+        if ok == 0 {
+            notice = Notice(text: "全部节点都连不上：节点可能已失效，请到订阅页点「立即更新」后再测速", isError: true)
+        } else if total > 0 {
+            notice = Notice(text: "测速完成：\(ok)/\(total) 个可用", isError: false)
         }
     }
 

@@ -116,7 +116,6 @@ actor Guardian {
     private var heartbeatTask: Task<Void, Never>?
 
     static let probeURL = "http://cp.cloudflare.com/generate_204"
-    static let subscriptionUA = "clash.meta mihomo/1.19 AIGuard/\(AIGuardVersion)"
 
     init(paths: DaemonPaths, allowedUIDs: Set<uid_t>, dev: Bool = false) {
         self.paths = paths
@@ -844,7 +843,7 @@ actor Guardian {
         for port in ports {
             do {
                 let (data, resp) = try await fetcher.fetchLimited(url, viaPort: port, timeout: 20, maxBytes: 16 << 20,
-                                                                  headers: ["User-Agent": Self.subscriptionUA])
+                                                                  headers: ["User-Agent": SubscriptionParser.userAgent])
                 guard resp.statusCode == 200 else { throw SubscriptionError.http(resp.statusCode) }
                 let parsed = try SubscriptionParser.parse(data)
                 let headers = resp.allHeaderFields.reduce(into: [String: String]()) { $0["\($1.key)"] = "\($1.value)" }
@@ -852,7 +851,8 @@ actor Guardian {
                     SubscriptionUsage.parse(header: $0.value)
                 }
                 let info = SubscriptionInfo(url: url.absoluteString, name: SubscriptionParser.profileName(headers: headers),
-                                            lastUpdated: Date(), nodeCount: parsed.nodeCount, usage: usage)
+                                            lastUpdated: Date(), nodeCount: parsed.nodeCount, usage: usage,
+                                            userAgent: SubscriptionParser.userAgent)
                 return (parsed, info)
             } catch {
                 lastErr = error
@@ -931,9 +931,9 @@ actor Guardian {
     }
 
     private func autoRefreshSubscription(now: Date) async {
-        guard let sub = settings.subscription else { return }
-        let age = sub.lastUpdated.map { now.timeIntervalSince($0) } ?? .infinity
-        guard age > Double(settings.subscriptionUpdateHours) * 3600 else { return }
+        guard let sub = settings.subscription,
+              sub.needsRefresh(now: now, updateHours: settings.subscriptionUpdateHours, userAgent: SubscriptionParser.userAgent)
+        else { return }
         _ = await refreshSubscription(manual: false)
     }
 
