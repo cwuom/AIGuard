@@ -101,6 +101,34 @@ class SubscriptionTest {
         assertEquals("sub.example.com", info.host)
     }
 
+    private val vless = "vless://bfe94df7-c3f7-4f97-a48a-237dfdcda818@dmit.us.example.com:18715/?type=ws&encryption=none&flow=&host=bing.com&path=%2F&security=tls&sni=dmit.us.example.com&allowInsecure=1&fp=qq#%5Bvless%5D%E7%BE%8E%E5%9B%BD1"
+
+    @Test
+    fun pastedNodeLinksBecomeProviderContent() {
+        assertNull(SubscriptionParser.validateUrl(vless))
+        val one = SubscriptionParser.parseNodeLinks("  $vless\n")!!
+        assertEquals(ParsedSubscription(1, "$vless\n"), one)
+        assertEquals(listOf("dmit.us.example.com"), SubscriptionParser.serverHosts(one.providerContent))
+        // 单行输入框把换行吞成空格；节点名里的空格不能被拆开
+        val trojan = "trojan://pw@t.example.com:443?sni=t.example.com#US 02"
+        assertEquals(ParsedSubscription(2, "$vless\n$trojan\n"), SubscriptionParser.parseNodeLinks("$vless \t$trojan"))
+        assertNull(SubscriptionParser.parseNodeLinks("hello world"))
+        assertNull(SubscriptionParser.parseNodeLinks("vless://"))
+    }
+
+    @Test
+    fun manualNodesAppendAndNeverRefresh() {
+        val trojan = "trojan://pw@t.example.com:443#US 02"
+        val added = SubscriptionParser.parseNodeLinks("$trojan\n$vless")!!
+        assertEquals(ParsedSubscription(2, "$vless\n$trojan\n"), SubscriptionParser.appendNodeLinks(added, "$vless\n"))
+        val info = SubscriptionInfo(url = SubscriptionInfo.MANUAL_NODES_URL)
+        assertTrue(info.isManualNodes)
+        assertFalse(info.needsRefresh(1_800_000_000_000L, 1, "ua"))
+        assertNull(info.host)
+        assertFalse(info.maskedUrl.contains("aiguard:"))
+        assertFalse(SubscriptionInfo(url = "https://sub.example.com/a").isManualNodes)
+    }
+
     /** 回归：机场给 clash.meta UA 下发已下线的旧线路，换 UA 后旧订阅必须马上重新下载 */
     @Test
     fun subscriptionFetchedWithOldUserAgentIsRefreshedImmediately() {

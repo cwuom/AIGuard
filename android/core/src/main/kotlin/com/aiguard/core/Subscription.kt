@@ -17,7 +17,7 @@ data class ParsedSubscription(
 
 class SubscriptionException(message: String) : Exception(message) {
     companion object {
-        const val INVALID_URL = "订阅链接无效，只支持 http/https"
+        const val INVALID_URL = "请输入 http/https 订阅链接，或 vless:// 等节点链接"
         const val EMPTY = "订阅返回了空内容"
         const val UNRECOGNIZED = "无法识别订阅格式（需要 Clash YAML 或节点链接列表）"
         const val NO_NODES = "订阅里没有可用节点"
@@ -75,6 +75,20 @@ object SubscriptionParser {
         }
         if (nodes.isEmpty()) return null
         return ParsedSubscription(nodes.size, nodes.joinToString("\n") + "\n")
+    }
+
+    private val linkBoundary = Regex("\\s+(?=(?i:${schemes.joinToString("|") { Regex.escape(it) }}))")
+
+    /**
+     * 用户直接粘贴的节点分享链接（vless:// 等），可以一次粘贴多条。
+     * 单行输入框会把换行吞成空格，所以空白后紧跟协议头的地方也当作分隔
+     */
+    fun parseNodeLinks(input: String): ParsedSubscription? = parseUriList(input.replace(linkBoundary, "\n"))
+
+    /** 在已有的手动节点后追加新节点，完全相同的链接只留一条 */
+    fun appendNodeLinks(added: ParsedSubscription, existing: String): ParsedSubscription {
+        val lines = (existing.lines() + added.providerContent.lines()).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        return ParsedSubscription(lines.size, lines.joinToString("\n") + "\n")
     }
 
     fun decodeBase64(text: String): String? {

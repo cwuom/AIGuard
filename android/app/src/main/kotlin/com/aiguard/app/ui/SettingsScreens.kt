@@ -218,7 +218,7 @@ private fun SubscriptionCard(vm: GuardViewModel, busy: Boolean, onRemove: () -> 
             Text(sub.name ?: "订阅", style = MaterialTheme.typography.bodyLarge)
             InfoRow("链接", sub.maskedUrl, mono = true)
             InfoRow("节点", "${sub.nodeCount} 个")
-            sub.lastUpdated?.let { InfoRow("更新", relativeTime(it)) }
+            sub.lastUpdated?.let { InfoRow(if (sub.isManualNodes) "添加" else "更新", relativeTime(it)) }
             sub.usage?.let { u ->
                 if (u.total > 0) {
                     LinearProgressIndicator(progress = { (u.used.toDouble() / u.total).coerceIn(0.0, 1.0).toFloat() }, modifier = Modifier.fillMaxWidth())
@@ -228,18 +228,18 @@ private fun SubscriptionCard(vm: GuardViewModel, busy: Boolean, onRemove: () -> 
             }
             sub.lastError?.let { InfoRow("上次失败", it, valueColor = status.warn) }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilledTonalButton(onClick = vm::refreshSubscription, enabled = !busy) { Text("立即更新") }
+                if (!sub.isManualNodes) FilledTonalButton(onClick = vm::refreshSubscription, enabled = !busy) { Text("立即更新") }
                 OutlinedButton(onClick = onRemove, enabled = !busy) { Text("移除") }
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         }
         OutlinedTextField(
             value = url, onValueChange = { url = it }, modifier = Modifier.fillMaxWidth(),
-            label = { Text(if (sub == null) "订阅链接" else "替换为新的订阅链接") },
-            placeholder = { Text("https://…") }, singleLine = true,
+            label = { Text(if (sub == null) "订阅或节点链接" else if (sub.isManualNodes) "添加节点或替换为订阅" else "替换为新的订阅或节点链接") },
+            placeholder = { Text("https://… 或 vless://…") }, maxLines = 4,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
         )
-        Text("支持 Clash YAML 与节点链接列表；只取节点，分流规则由本软件负责。订阅链接本身是凭据，界面只显示脱敏后的地址。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text("支持 Clash YAML 订阅，也可以直接粘贴 vless://、trojan:// 等节点链接（可多条，会追加到已有的手动节点）；只取节点，分流规则由本软件负责。链接本身是凭据，界面只显示脱敏后的地址。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Button(onClick = {
             vm.importSubscription(url)
             url = ""

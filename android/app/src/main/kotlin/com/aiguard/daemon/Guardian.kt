@@ -942,6 +942,7 @@ class Guardian(private val selfPackage: String, private val version: String) {
         val backup = File(Paths.providerFile.path + ".bak")
         if (Paths.providerFile.isFile) Paths.providerFile.copyTo(backup, overwrite = true)
         writeAtomic(Paths.providerFile, parsed.providerContent)
+        val previous = settings.subscription
         settings = settings.copy(subscription = info)
         saveSettings()
 
@@ -960,6 +961,9 @@ class Guardian(private val selfPackage: String, private val version: String) {
             if (backup.isFile) {
                 backup.copyTo(Paths.providerFile, overwrite = true)
                 api.reloadProvider(GroupName.PROVIDER)
+                // 文件回滚了，订阅信息也要跟着回去，否则旧节点会被当成新链接的内容去刷新
+                settings = settings.copy(subscription = previous)
+                saveSettings()
             }
             throw SubscriptionException(SubscriptionException.NO_NODES)
         }
@@ -971,7 +975,7 @@ class Guardian(private val selfPackage: String, private val version: String) {
     }
 
     private suspend fun importSubscription(raw: String): IpcResponse {
-        val url = SubscriptionParser.validateUrl(raw)?.toString() ?: return IpcResponse.failure(SubscriptionException.INVALID_URL)
+        val url = SubscriptionParser.validateUrl(raw)?.toString() ?: return importNodeLinks(raw)
         return try {
             val (parsed, info) = downloadSubscription(url)
             installSubscription(parsed, info)
@@ -985,8 +989,27 @@ class Guardian(private val selfPackage: String, private val version: String) {
         }
     }
 
+    /** 粘贴的节点链接不用下载：已经是手动节点就追加，否则替换掉原来的订阅 */
+    private suspend fun importNodeLinks(raw: String): IpcResponse {
+        var parsed = SubscriptionParser.parseNodeLinks(raw) ?: return IpcResponse.failure(SubscriptionException.INVALID_URL)
+        if (settings.subscription?.isManualNodes == true) {
+            runCatching { Paths.providerFile.readText() }.getOrNull()?.let { parsed = SubscriptionParser.appendNodeLinks(parsed, it) }
+        }
+        return try {
+            installSubscription(parsed, SubscriptionInfo(SubscriptionInfo.MANUAL_NODES_URL, "手动节点", wall(), parsed.nodeCount, userAgent = SUBSCRIPTION_UA))
+            log(EventLevel.INFO, "已添加节点链接，共 ${settings.subscription?.nodeCount ?: parsed.nodeCount} 个节点")
+            IpcResponse(status = snapshotStatus())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log(EventLevel.WARNING, "节点链接导入失败：${e.message}")
+            IpcResponse.failure(e.message ?: "节点链接导入失败")
+        }
+    }
+
     private suspend fun refreshSubscription(manual: Boolean): IpcResponse {
         val sub = settings.subscription ?: return IpcResponse.failure("还没有导入订阅")
+        if (sub.isManualNodes) return IpcResponse.failure("手动添加的节点没有订阅地址，不需要更新")
         return try {
             val (parsed, info) = downloadSubscription(sub.url)
             installSubscription(parsed, info.copy(name = info.name ?: sub.name))

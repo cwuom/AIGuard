@@ -157,7 +157,7 @@ class GuardViewModel(app: Application) : AndroidViewModel(app) {
         act("保存设置", IpcRequest.UpdateSettings(next))
     }
 
-    fun importSubscription(url: String) = act("导入订阅", IpcRequest.ImportSubscription(url.trim()), "订阅已导入")
+    fun importSubscription(url: String) = act("导入", IpcRequest.ImportSubscription(url.trim()), "已导入")
     fun refreshSubscription() = act("更新订阅", IpcRequest.RefreshSubscription, "订阅已更新")
     fun removeSubscription() = act("移除订阅", IpcRequest.RemoveSubscription, "订阅已移除")
     fun tripFuse() = act("手动熔断", IpcRequest.TripFuse)
