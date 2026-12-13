@@ -871,6 +871,7 @@ actor Guardian {
         }
         try parsed.providerContent.write(toFile: paths.providerFile, atomically: true, encoding: .utf8)
         chmod(paths.providerFile, 0o600)
+        let previous = settings.subscription
         settings.subscription = info
         saveSettings()
 
@@ -889,6 +890,9 @@ actor Guardian {
                 try? fm.removeItem(atPath: paths.providerFile)
                 try? fm.moveItem(atPath: backup, toPath: paths.providerFile)
                 _ = await api.reloadProvider(GroupName.providerName)
+                // 文件回滚了，订阅信息也要跟着回去，否则旧节点会被当成新链接的内容去刷新
+                settings.subscription = previous
+                saveSettings()
             }
             throw SubscriptionError.noNodes
         }
@@ -900,7 +904,7 @@ actor Guardian {
     }
 
     private func importSubscription(_ urlString: String) async -> IPCResponse {
-        guard let url = SubscriptionParser.validateURL(urlString) else { return .failure(SubscriptionError.invalidURL.localizedDescription) }
+        guard let url = SubscriptionParser.validateURL(urlString) else { return await importNodeLinks(urlString) }
         do {
             let (parsed, info) = try await downloadSubscription(url)
             try await installSubscription(parsed, info: info)
@@ -912,8 +916,30 @@ actor Guardian {
         }
     }
 
+    /// 粘贴的节点链接不用下载：已经是手动节点就追加，否则替换掉原来的订阅
+    private func importNodeLinks(_ input: String) async -> IPCResponse {
+        guard var parsed = SubscriptionParser.parseNodeLinks(input) else {
+            return .failure(SubscriptionError.invalidURL.localizedDescription)
+        }
+        if settings.subscription?.isManualNodes == true,
+           let existing = try? String(contentsOfFile: paths.providerFile, encoding: .utf8) {
+            parsed = SubscriptionParser.appendNodeLinks(parsed, to: existing)
+        }
+        let info = SubscriptionInfo(url: SubscriptionInfo.manualNodesURL, name: "手动节点", lastUpdated: Date(),
+                                    nodeCount: parsed.nodeCount, userAgent: SubscriptionParser.userAgent)
+        do {
+            try await installSubscription(parsed, info: info)
+            log(.info, "已添加节点链接，共 \(settings.subscription?.nodeCount ?? parsed.nodeCount) 个节点")
+            return IPCResponse(status: snapshotStatus())
+        } catch {
+            log(.warning, "节点链接导入失败：\(error.localizedDescription)")
+            return .failure(error.localizedDescription)
+        }
+    }
+
     private func refreshSubscription(manual: Bool) async -> IPCResponse {
         guard var sub = settings.subscription, let url = URL(string: sub.url) else { return .failure("还没有导入订阅") }
+        if sub.isManualNodes { return .failure("手动添加的节点没有订阅地址，不需要更新") }
         do {
             let (parsed, info) = try await downloadSubscription(url)
             var merged = info

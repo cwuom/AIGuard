@@ -81,14 +81,21 @@ public struct SubscriptionInfo: Codable, Sendable, Equatable {
         self.userAgent = userAgent
     }
 
+    /// 手动粘贴的节点链接没有订阅地址，用这个占位值标记
+    public static let manualNodesURL = "aiguard:manual-nodes"
+
+    public var isManualNodes: Bool { url == Self.manualNodesURL }
+
     /// 超过更新周期，或不是用当前 UA 下载的（含升级前的旧订阅），都要重新下载
     public func needsRefresh(now: Date, updateHours: Int, userAgent current: String) -> Bool {
+        if isManualNodes { return false }
         guard userAgent == current, let lastUpdated else { return true }
         return now.timeIntervalSince(lastUpdated) > Double(updateHours) * 3600
     }
 
     /// 订阅链接本身就是凭据，界面和日志只展示脱敏版本
     public var maskedURL: String {
+        if isManualNodes { return "手动添加的节点" }
         guard let comps = URLComponents(string: url), let host = comps.host else { return "••••" }
         let path = comps.path
         let tail = path.count > 4 ? String(path.suffix(4)) : ""

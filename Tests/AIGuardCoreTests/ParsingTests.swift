@@ -155,6 +155,40 @@ struct SubscriptionTests {
         #expect(legacy.userAgent == nil)
         #expect(legacy.needsRefresh(now: Date(timeIntervalSinceReferenceDate: 60), updateHours: 12, userAgent: ua))
     }
+
+    static let vless = "vless://bfe94df7-c3f7-4f97-a48a-237dfdcda818@dmit.us.example.com:18715/?type=ws&encryption=none&flow=&host=bing.com&path=%2F&security=tls&sni=dmit.us.example.com&allowInsecure=1&fp=qq#%5Bvless%5D%E7%BE%8E%E5%9B%BD1"
+
+    @Test func pastedNodeLinksBecomeProviderContent() throws {
+        #expect(SubscriptionParser.validateURL(Self.vless) == nil)
+        let one = try #require(SubscriptionParser.parseNodeLinks("  \(Self.vless)\n"))
+        #expect(one.nodeCount == 1)
+        #expect(one.providerContent == Self.vless + "\n")
+        #expect(SubscriptionParser.serverHosts(providerContent: one.providerContent) == ["dmit.us.example.com"])
+
+        // 单行输入框把换行吞成空格；节点名里的空格不能被拆开
+        let trojan = "trojan://pw@t.example.com:443?sni=t.example.com#US 02"
+        let two = try #require(SubscriptionParser.parseNodeLinks("\(Self.vless) \(trojan)"))
+        #expect(two.providerContent == "\(Self.vless)\n\(trojan)\n")
+
+        #expect(SubscriptionParser.parseNodeLinks("hello world") == nil)
+        #expect(SubscriptionParser.parseNodeLinks("vless://") == nil)
+    }
+
+    @Test func manualNodesAppendWithoutDuplicates() throws {
+        let trojan = "trojan://pw@t.example.com:443#US 02"
+        let added = try #require(SubscriptionParser.parseNodeLinks("\(trojan)\n\(Self.vless)"))
+        let merged = SubscriptionParser.appendNodeLinks(added, to: Self.vless + "\n")
+        #expect(merged.nodeCount == 2)
+        #expect(merged.providerContent == "\(Self.vless)\n\(trojan)\n")
+    }
+
+    @Test func manualNodesNeverAutoRefreshAndStayMasked() {
+        let info = SubscriptionInfo(url: SubscriptionInfo.manualNodesURL, lastUpdated: nil, userAgent: nil)
+        #expect(info.isManualNodes)
+        #expect(!info.needsRefresh(now: Date(), updateHours: 1, userAgent: SubscriptionParser.userAgent))
+        #expect(!info.maskedURL.contains("aiguard:"))
+        #expect(!SubscriptionInfo(url: "https://sub.example.com/a").isManualNodes)
+    }
 }
 
 struct TraceAndSettingsTests {

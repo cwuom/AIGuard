@@ -144,7 +144,7 @@ final class GuardStore {
     }
 
     func importSubscription(_ url: String) async -> Bool {
-        await perform("subscription", .importSubscription(url: url), success: "订阅已导入", timeout: 90)
+        await perform("subscription", .importSubscription(url: url), success: "已导入", timeout: 90)
     }
 
     func refreshSubscription() async {

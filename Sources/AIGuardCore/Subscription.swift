@@ -21,7 +21,7 @@ public enum SubscriptionError: Error, LocalizedError, Equatable {
 
     public var errorDescription: String? {
         switch self {
-        case .invalidURL: return "订阅链接无效，只支持 http/https"
+        case .invalidURL: return "请输入 http/https 订阅链接，或 vless:// 等节点链接"
         case .empty: return "订阅返回了空内容"
         case .unrecognized: return "无法识别订阅格式（需要 Clash YAML 或节点链接列表）"
         case .noNodes: return "订阅里没有可用节点"
@@ -86,6 +86,23 @@ public enum SubscriptionParser {
             }
         guard !nodes.isEmpty else { return nil }
         return ParsedSubscription(format: .uriList, nodeCount: nodes.count, providerContent: nodes.joined(separator: "\n") + "\n")
+    }
+
+    /// 用户直接粘贴的节点分享链接（vless:// 等），可以一次粘贴多条。
+    /// 单行输入框会把换行吞成空格，所以空白后紧跟协议头的地方也当作分隔
+    public static func parseNodeLinks(_ input: String) -> ParsedSubscription? {
+        let alternation = schemes.map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|")
+        let text = input.replacingOccurrences(of: #"\s+(?=(?i:\#(alternation)))"#, with: "\n", options: .regularExpression)
+        return parseURIList(text)
+    }
+
+    /// 在已有的手动节点后追加新节点，完全相同的链接只留一条
+    public static func appendNodeLinks(_ added: ParsedSubscription, to existing: String) -> ParsedSubscription {
+        var seen = Set<String>()
+        let lines = (existing.components(separatedBy: .newlines) + added.providerContent.components(separatedBy: .newlines))
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+        return ParsedSubscription(format: .uriList, nodeCount: lines.count, providerContent: lines.joined(separator: "\n") + "\n")
     }
 
     static func decodeBase64(_ text: String) -> String? {
