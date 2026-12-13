@@ -102,6 +102,37 @@ func TestURLValidationAndMasking(t *testing.T) {
 	want(t, (SubscriptionInfo{URL: "/no/host"}).MaskedURL(), "••••")
 }
 
+const testVless = "vless://bfe94df7-c3f7-4f97-a48a-237dfdcda818@dmit.us.example.com:18715/?type=ws&encryption=none&flow=&host=bing.com&path=%2F&security=tls&sni=dmit.us.example.com&allowInsecure=1&fp=qq#%5Bvless%5D%E7%BE%8E%E5%9B%BD1"
+
+func TestPastedNodeLinksBecomeProviderContent(t *testing.T) {
+	check(t, ValidateSubscriptionURL(testVless) == nil, "share link treated as subscription URL")
+	one, ok := ParseNodeLinks("  " + testVless + "\n")
+	check(t, ok, "vless link rejected")
+	want(t, one, ParsedSubscription{1, testVless + "\n"})
+	want(t, ServerHosts(one.ProviderContent), []string{"dmit.us.example.com"})
+	// 单行输入框把换行吞成空格；节点名里的空格不能被拆开
+	trojan := "trojan://pw@t.example.com:443?sni=t.example.com#US 02"
+	two, ok := ParseNodeLinks(testVless + " \t" + trojan)
+	check(t, ok, "two links rejected")
+	want(t, two, ParsedSubscription{2, testVless + "\n" + trojan + "\n"})
+	_, ok = ParseNodeLinks("hello world")
+	check(t, !ok, "garbage accepted")
+	_, ok = ParseNodeLinks("vless://")
+	check(t, !ok, "empty link accepted")
+}
+
+func TestManualNodesAppendAndNeverRefresh(t *testing.T) {
+	trojan := "trojan://pw@t.example.com:443#US 02"
+	added, _ := ParseNodeLinks(trojan + "\n" + testVless)
+	want(t, AppendNodeLinks(added, testVless+"\n"), ParsedSubscription{2, testVless + "\n" + trojan + "\n"})
+	info := SubscriptionInfo{URL: ManualNodesURL}
+	check(t, info.IsManualNodes(), "manual marker not recognized")
+	check(t, !info.NeedsRefresh(1<<40, 1, "ua"), "manual nodes scheduled for refresh")
+	want(t, info.Host(), "")
+	check(t, !strings.Contains(info.MaskedURL(), "aiguard:"), "marker leaked into UI")
+	check(t, !(SubscriptionInfo{URL: "https://sub.example.com/a"}).IsManualNodes(), "URL treated as manual")
+}
+
 func TestExitTraceParsers(t *testing.T) {
 	want(t, ParseCloudflareTrace("fl=1\nip=1.2.3.4\nloc=jp\n"), ptr(ExitTrace{"1.2.3.4", "JP"}))
 	want(t, ParseCloudflareTrace("ip=1.2.3.4\nloc=XYZ\n"), nil)

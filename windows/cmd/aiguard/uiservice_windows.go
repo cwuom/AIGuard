@@ -53,6 +53,7 @@ type StateView struct {
 	Status        *core.GuardStatus `json:"status"`
 	ReasonTitle   string            `json:"reasonTitle,omitempty"`
 	SubMaskedURL  string            `json:"subMaskedUrl,omitempty"`
+	SubManual     bool              `json:"subManual,omitempty"`
 	RunningFromPF bool              `json:"runningFromProgramFiles"`
 }
 
@@ -117,6 +118,7 @@ func (u *UIService) State(ctx context.Context) StateView {
 			}
 			if r.Status.Subscription != nil {
 				v.SubMaskedURL = r.Status.Subscription.MaskedURL()
+				v.SubManual = r.Status.Subscription.IsManualNodes()
 			}
 		}
 	}

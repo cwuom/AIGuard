@@ -765,6 +765,51 @@ func TestImportSubscriptionReloadAndRollback(t *testing.T) {
 	ordered(t, b.calls.list(), "reload:"+b.paths.CoreConfig, "reload-provider", "reload-provider")
 }
 
+func TestImportNodeLinksAppendsAndRollsBack(t *testing.T) {
+	b := newFixture(t, core.DefaultSettings())
+	b.boot()
+	vless := "vless://bfe94df7-c3f7-4f97-a48a-237dfdcda818@192.0.2.7:18715/?type=ws&security=tls&sni=a.example.com&fp=qq#%5Bvless%5D%E7%BE%8E%E5%9B%BD1"
+	trojan := "trojan://pw@192.0.2.8:443#US 02"
+	b.controller.providerCount.Store(1)
+	r := b.request(t, core.Request{Type: core.RequestImportSubscription, URL: vless})
+	if !r.OK || r.Status.Subscription == nil || !r.Status.Subscription.IsManualNodes() {
+		t.Fatalf("import: %+v", r)
+	}
+	b.controller.providerCount.Store(2)
+	r = b.request(t, core.Request{Type: core.RequestImportSubscription, URL: trojan + " " + vless})
+	if !r.OK || r.Status.Subscription.NodeCount != 2 {
+		t.Fatalf("append: %+v", r)
+	}
+	contents, err := os.ReadFile(b.paths.ProviderFile)
+	if err != nil || string(contents) != vless+"\n"+trojan+"\n" {
+		t.Fatalf("provider: %q %v", contents, err)
+	}
+	if r := b.request(t, core.Request{Type: core.RequestRefreshSubscription}); r.OK {
+		t.Fatal("manual nodes refreshed")
+	}
+	if r := b.request(t, core.Request{Type: core.RequestImportSubscription, URL: "not a link"}); r.OK {
+		t.Fatal("garbage accepted")
+	}
+	// 内核解析出 0 个节点：文件和订阅信息都回到上一版
+	b.controller.providerCount.Store(0)
+	b.g.mu.Lock()
+	before := *b.g.settings.Subscription
+	b.g.mu.Unlock()
+	if r := b.request(t, core.Request{Type: core.RequestImportSubscription, URL: "trojan://pw@192.0.2.9:443#broken"}); r.OK {
+		t.Fatal("zero-node import accepted")
+	}
+	after, err := os.ReadFile(b.paths.ProviderFile)
+	if err != nil || string(after) != string(contents) {
+		t.Fatalf("rollback: %q %v", after, err)
+	}
+	b.g.mu.Lock()
+	got := *b.g.settings.Subscription
+	b.g.mu.Unlock()
+	if got.NodeCount != before.NodeCount || got.URL != before.URL {
+		t.Fatalf("settings not rolled back: %+v", got)
+	}
+}
+
 func TestEventsCapCursorAndClearPersistence(t *testing.T) {
 	b := newFixture(t, core.DefaultSettings())
 	b.g.mu.Lock()

@@ -20,7 +20,7 @@ type ParsedSubscription struct {
 }
 
 var (
-	ErrInvalidSubscriptionURL   = errors.New("订阅链接无效，只支持 http/https")
+	ErrInvalidSubscriptionURL   = errors.New("请输入 http/https 订阅链接，或 vless:// 等节点链接")
 	ErrEmptySubscription        = errors.New("订阅返回了空内容")
 	ErrUnrecognizedSubscription = errors.New("无法识别订阅格式（需要 Clash YAML 或节点链接列表）")
 	ErrNoSubscriptionNodes      = errors.New("订阅里没有可用节点")
@@ -185,6 +185,40 @@ func ParseURIList(text string) (ParsedSubscription, bool) {
 		return ParsedSubscription{}, false
 	}
 	return ParsedSubscription{len(nodes), strings.Join(nodes, "\n") + "\n"}, true
+}
+
+var whitespaceRun = regexp.MustCompile(`\s+`)
+
+// ParseNodeLinks 解析用户直接粘贴的节点分享链接（vless:// 等），可以一次粘贴多条。
+// 单行输入框会把换行吞成空格，所以空白后紧跟协议头的地方也当作分隔
+func ParseNodeLinks(input string) (ParsedSubscription, bool) {
+	var b strings.Builder
+	last := 0
+	for _, span := range whitespaceRun.FindAllStringIndex(input, -1) {
+		b.WriteString(input[last:span[0]])
+		if isSubscriptionScheme(strings.ToLower(input[span[1]:])) {
+			b.WriteByte('\n')
+		} else {
+			b.WriteString(input[span[0]:span[1]])
+		}
+		last = span[1]
+	}
+	b.WriteString(input[last:])
+	return ParseURIList(b.String())
+}
+
+// AppendNodeLinks 在已有的手动节点后追加新节点，完全相同的链接只留一条
+func AppendNodeLinks(added ParsedSubscription, existing string) ParsedSubscription {
+	seen := make(map[string]bool)
+	var out []string
+	for _, line := range append(lines(existing), lines(added.ProviderContent)...) {
+		line = strings.TrimSpace(line)
+		if line != "" && !seen[line] {
+			seen[line] = true
+			out = append(out, line)
+		}
+	}
+	return ParsedSubscription{len(out), strings.Join(out, "\n") + "\n"}
 }
 
 func DecodeSubscriptionBase64(text string) (string, bool) {

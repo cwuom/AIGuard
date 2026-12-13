@@ -129,6 +129,7 @@ func (g *Guardian) installSubscription(ctx context.Context, parsed core.ParsedSu
 	if err := writeAtomic(provider, []byte(parsed.ProviderContent)); err != nil {
 		return err
 	}
+	previous := g.settings.Subscription
 	g.settings.Subscription = &info
 	g.saveSettings()
 	g.epoch++
@@ -153,6 +154,9 @@ func (g *Guardian) installSubscription(ctx context.Context, parsed core.ParsedSu
 						return err
 					}
 					outside(g, func() bool { return g.api.ReloadProvider(ctx, core.GroupProvider) })
+					// 文件回滚了，订阅信息也要跟着回去，否则旧节点会被当成新链接的内容去刷新
+					g.settings.Subscription = previous
+					g.saveSettings()
 				}
 				return core.ErrNoSubscriptionNodes
 			}
@@ -172,7 +176,7 @@ func (g *Guardian) installSubscription(ctx context.Context, parsed core.ParsedSu
 func (g *Guardian) importSubscription(ctx context.Context, raw string) core.IpcResponse {
 	url := core.ValidateSubscriptionURL(raw)
 	if url == nil {
-		return core.FailureResponse(core.ErrInvalidSubscriptionURL.Error())
+		return g.importNodeLinks(ctx, raw)
 	}
 	parsed, info, err := g.downloadSubscription(ctx, url.String())
 	if err == nil && g.active(ctx) {
@@ -193,10 +197,39 @@ func (g *Guardian) importSubscription(ctx context.Context, raw string) core.IpcR
 	return g.statusResponse()
 }
 
+// importNodeLinks 粘贴的节点链接不用下载：已经是手动节点就追加，否则替换掉原来的订阅
+func (g *Guardian) importNodeLinks(ctx context.Context, raw string) core.IpcResponse {
+	parsed, ok := core.ParseNodeLinks(raw)
+	if !ok {
+		return core.FailureResponse(core.ErrInvalidSubscriptionURL.Error())
+	}
+	if sub := g.settings.Subscription; sub != nil && sub.IsManualNodes() {
+		if existing, err := os.ReadFile(g.options.Paths.ProviderFile); err == nil {
+			parsed = core.AppendNodeLinks(parsed, string(existing))
+		}
+	}
+	err := g.installSubscription(ctx, parsed, core.SubscriptionInfo{
+		URL: core.ManualNodesURL, Name: new("手动节点"), LastUpdated: new(g.wall()), NodeCount: parsed.NodeCount,
+		UserAgent: new(subscriptionUA),
+	})
+	if !g.active(ctx) {
+		return core.FailureResponse("请求已取消")
+	}
+	if err != nil {
+		g.log(core.EventWarning, "节点链接导入失败："+err.Error())
+		return core.FailureResponse(err.Error())
+	}
+	g.log(core.EventInfo, fmt.Sprintf("已添加节点链接，共 %d 个节点", g.settings.Subscription.NodeCount))
+	return g.statusResponse()
+}
+
 func (g *Guardian) refreshSubscription(ctx context.Context, manual bool) core.IpcResponse {
 	sub := g.settings.Subscription
 	if sub == nil {
 		return core.FailureResponse("还没有导入订阅")
+	}
+	if sub.IsManualNodes() {
+		return core.FailureResponse("手动添加的节点没有订阅地址，不需要更新")
 	}
 	parsed, info, err := g.downloadSubscription(ctx, sub.URL)
 	if err == nil && g.active(ctx) {

@@ -97,8 +97,16 @@ type SubscriptionInfo struct {
 	UserAgent *string `json:"userAgent,omitempty"`
 }
 
+// ManualNodesURL 标记手动粘贴的节点链接：它们没有订阅地址
+const ManualNodesURL = "aiguard:manual-nodes"
+
+func (s SubscriptionInfo) IsManualNodes() bool { return s.URL == ManualNodesURL }
+
 // NeedsRefresh 超过更新周期，或不是用当前 UA 下载的（含升级前的旧订阅），都要重新下载
 func (s SubscriptionInfo) NeedsRefresh(nowMs int64, updateHours int, userAgent string) bool {
+	if s.IsManualNodes() {
+		return false
+	}
 	if s.UserAgent == nil || *s.UserAgent != userAgent || s.LastUpdated == nil {
 		return true
 	}
@@ -116,6 +124,9 @@ func (s *SubscriptionInfo) UnmarshalJSON(data []byte) error {
 }
 
 func (s SubscriptionInfo) MaskedURL() string {
+	if s.IsManualNodes() {
+		return "手动添加的节点"
+	}
 	u, host := parseSubscriptionURL(s.URL)
 	if u == nil || host == "" {
 		return "••••"

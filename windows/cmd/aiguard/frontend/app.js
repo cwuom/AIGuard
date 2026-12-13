@@ -497,43 +497,44 @@ function renderSubscription(force) {
   const sub = st?.subscription;
   if (force || el.dataset.sub !== JSON.stringify(sub ?? null)) {
     el.dataset.sub = JSON.stringify(sub ?? null);
+    const manual = !!state.ui.subManual;
     const u = sub?.usage;
     const used = u ? u.upload + u.download : 0;
     const pct = u && u.total > 0 ? Math.min(100, Math.round((used / u.total) * 100)) : null;
     el.innerHTML = `
-      <div class="page-head"><div><h1 id="h-subscription">订阅</h1><p class="lede">粘贴机场的 Clash / mihomo 订阅链接。链接本身就是凭据，界面和日志只显示脱敏后的地址。</p></div></div>
+      <div class="page-head"><div><h1 id="h-subscription">订阅</h1><p class="lede">粘贴机场的 Clash / mihomo 订阅链接，或者直接粘贴 vless://、trojan:// 等节点链接（可多条）。链接本身就是凭据，界面和日志只显示脱敏后的地址。</p></div></div>
       <div class="card pad">
-        <label for="sub-url" class="row-title">订阅链接</label>
+        <label for="sub-url" class="row-title">订阅或节点链接</label>
         <div class="input-row" style="margin-top:8px">
-          <input type="url" id="sub-url" placeholder="https://…" autocomplete="off" spellcheck="false">
-          <button class="btn primary" data-busy="import" id="sub-import">${icon("download")}${sub ? "替换订阅" : "导入"}</button>
+          <input type="text" id="sub-url" placeholder="https://… 或 vless://…" autocomplete="off" spellcheck="false">
+          <button class="btn primary" data-busy="import" id="sub-import">${icon("download")}${sub ? (manual ? "添加或替换" : "替换订阅") : "导入"}</button>
         </div>
-        <p class="faint" style="margin:8px 0 0">熔断期间也能下载：内核自己的直连入站不经过闸门。下载到的订阅解析出 0 个节点时自动回滚，不会覆盖能用的旧订阅。</p>
+        <p class="faint" style="margin:8px 0 0">熔断期间也能下载：内核自己的直连入站不经过闸门。下载到的订阅解析出 0 个节点时自动回滚，不会覆盖能用的旧订阅。节点链接会追加到已有的手动节点里，导入订阅则替换全部节点。</p>
       </div>
       ${sub ? `
-      <h2>当前订阅</h2>
+      <h2>${manual ? "手动节点" : "当前订阅"}</h2>
       <div class="card">
         <div class="row"><div class="row-text"><div class="row-title">${esc(sub.name || "未命名订阅")}</div><div class="row-desc mono">${esc(state.ui.subMaskedUrl || "")}</div></div>
-          <button class="btn" data-busy="refresh" id="sub-refresh">${icon("refresh")}立即更新</button>
+          ${manual ? "" : `<button class="btn" data-busy="refresh" id="sub-refresh">${icon("refresh")}立即更新</button>`}
           <button class="btn subtle" data-busy="remove" id="sub-remove">${icon("trash")}移除</button></div>
-        <div class="row"><div class="row-text"><div class="row-title">节点</div><div class="row-desc">${sub.nodeCount} 个，更新于 ${fmtAgo(sub.lastUpdated)}${sub.lastError ? `；上次更新失败：${esc(sub.lastError)}` : ""}</div></div></div>
+        <div class="row"><div class="row-text"><div class="row-title">节点</div><div class="row-desc">${sub.nodeCount} 个，${manual ? "添加" : "更新"}于 ${fmtAgo(sub.lastUpdated)}${sub.lastError ? `；上次更新失败：${esc(sub.lastError)}` : ""}</div></div></div>
         ${u ? `<div class="row"><div class="row-text"><div class="row-title">流量</div>
           <div class="row-desc">已用 ${fmtBytes(used)}${u.total ? ` / ${fmtBytes(u.total)}` : ""}${u.expire ? `，${new Date(u.expire * 1000).toLocaleDateString("zh-CN")} 到期` : ""}</div>
           ${pct != null ? `<div class="progress ${pct > 90 ? "tone-danger" : "tone-ok"}" style="max-width:none"><div style="width:${pct}%"></div></div>` : ""}</div></div>` : ""}
-        <div class="row"><div class="row-text"><div class="row-title">自动更新间隔</div><div class="row-desc">每隔这么久在后台更新一次订阅</div></div>
-          <select id="sub-hours" aria-label="自动更新间隔">${[6, 12, 24, 48, 168].map((h) => `<option value="${h}" ${state.settings?.subscriptionUpdateHours === h ? "selected" : ""}>${h < 24 ? `${h} 小时` : `${h / 24} 天`}</option>`).join("")}</select></div>
+        ${manual ? "" : `<div class="row"><div class="row-text"><div class="row-title">自动更新间隔</div><div class="row-desc">每隔这么久在后台更新一次订阅</div></div>
+          <select id="sub-hours" aria-label="自动更新间隔">${[6, 12, 24, 48, 168].map((h) => `<option value="${h}" ${state.settings?.subscriptionUpdateHours === h ? "selected" : ""}>${h < 24 ? `${h} 小时` : `${h / 24} 天`}</option>`).join("")}</select></div>`}
       </div>` : `
       <div class="empty">${icon("sub")}<div>还没有订阅</div><p class="faint">没有订阅时处于「直连阻断 AI」：只放行大陆网站，所有 AI 服务被拒绝。</p></div>`}`;
     $("#sub-import", el).addEventListener("click", () => {
       const url = $("#sub-url", el).value.trim();
-      if (!url) { toast("先粘贴订阅链接", "warn"); return; }
-      run("import", async () => { const r = await api("ImportSubscription", url); $("#sub-url", el).value = ""; return r; }, "订阅已导入");
+      if (!url) { toast("先粘贴订阅或节点链接", "warn"); return; }
+      run("import", async () => { const r = await api("ImportSubscription", url); $("#sub-url", el).value = ""; return r; }, "已导入");
     });
     $("#sub-url", el).addEventListener("keydown", (e) => { if (e.key === "Enter") $("#sub-import", el).click(); });
     $("#sub-refresh", el)?.addEventListener("click", () => run("refresh", () => api("RefreshSubscription"), "订阅已更新"));
     $("#sub-remove", el)?.addEventListener("click", () =>
-      confirmDialog({ title: "移除订阅？", text: "移除后进入「直连阻断 AI」：只放行大陆网站，所有 AI 服务被拒绝。", ok: "移除", danger: true })
-        .then((yes) => yes && run("remove", () => api("RemoveSubscription"), "订阅已移除")));
+      confirmDialog({ title: manual ? "移除全部手动节点？" : "移除订阅？", text: "移除后进入「直连阻断 AI」：只放行大陆网站，所有 AI 服务被拒绝。", ok: "移除", danger: true })
+        .then((yes) => yes && run("remove", () => api("RemoveSubscription"), "已移除")));
     $("#sub-hours", el)?.addEventListener("change", (e) => saveSettings({ subscriptionUpdateHours: Number(e.target.value) }));
     renderBusy();
   }
