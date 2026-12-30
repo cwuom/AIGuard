@@ -88,9 +88,60 @@ class Ipv6TargetsTest {
     }
 
     @Test
+    fun downstreamRequiresForwardingToAnotherActivePhysicalInterface() {
+        val tables = Ipv6Targets.routeTables(
+            mapOf("wlan0" to 3, "wlan1" to 4, "usb0" to 5, "eth0" to 6, "rmnet_data0" to 7, "aiguard" to 8, "v4-rmnet_data0" to 9),
+        )
+        val rules = """
+            9000: from all iif aiguard goto 9010
+            9001: not from all iif lo lookup 2022
+            17000: from all iif lo oif wlan0 lookup 1003
+            21000: from all iif wlan1 lookup 1003
+            21000: from all iif usb0 lookup v4-rmnet_data0
+            21000: from all iif eth0 lookup wlan0
+            21000: from all iif wlan0 lookup wlan0
+            21000: from all iif wlan0 lookup 1008
+            21000: from all iif wlan0 lookup 2022
+            21000: from all iif rmnet_data0 lookup wlan0
+            21000: from all iif wlan3 lookup 1003
+        """.trimIndent()
+        assertEquals(setOf("wlan1", "usb0", "eth0"), Ipv6Targets.tetherLinks(rules, tables).downstreams)
+        assertEquals(setOf("wlan0", "rmnet_data0"), Ipv6Targets.tetherLinks(rules, tables).uplinks)
+        assertTrue(Ipv6Targets.tetherLinks(ipRule, tables).downstreams.isEmpty())
+    }
+
+    @Test
+    fun downstreamAndHostIpv6ControlsAreIndependent() {
+        val client = Ipv6Targets.Iface("wlan1", true, isDownstream = true)
+        val upstream = Ipv6Targets.Iface("wlan0", true)
+        val all = listOf(client, upstream, Ipv6Targets.Iface("ap0", true))
+        for (protect in listOf(true, false)) {
+            for (disable in listOf(true, false)) {
+                for (iface in all) {
+                    val decision = Ipv6Targets.decide(iface, all, emptyMap(), protectHotspot = protect, disableUpstream = disable)
+                    assertEquals(iface.name, if (iface == upstream) disable else protect, decision == Decision.DISABLE)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun nativeTetheringKeepsOnlyItsOwnUplinkWhileTheHostIsProtected() {
+        val wifi = Ipv6Targets.Iface("wlan0", true, tetherUplink = true)
+        val other = Ipv6Targets.Iface("eth0", true)
+        val all = listOf(wifi, other)
+        assertEquals(Decision.RESTORE, Ipv6Targets.decide(wifi, all, emptyMap()))
+        assertEquals(Decision.DISABLE, Ipv6Targets.decide(other, all, emptyMap()))
+        assertEquals(Decision.DISABLE, Ipv6Targets.decide(wifi, all, emptyMap(), protectHotspot = true))
+    }
+
+    @Test
     fun lanAndVirtualInterfaces() {
-        for (n in listOf("wlan0", "eth0", "swlan0", "ap0", "rndis0")) {
+        for (n in listOf("wlan0", "eth0", "usb0", "rndis0")) {
             assertEquals(n, Decision.DISABLE, Ipv6Targets.decide(Ipv6Targets.Iface(n, false), emptyList(), emptyMap()))
+        }
+        for (n in listOf("swlan0", "ap0", "softap1", "br_softap0")) {
+            assertEquals(n, Decision.RESTORE, Ipv6Targets.decide(Ipv6Targets.Iface(n, true), emptyList(), emptyMap()))
         }
         for (n in listOf("lo", "tun0", "aiguard", "dummy0", "rmnet_ipa0", "rmnet_mhi0")) {
             assertEquals(n, Decision.IGNORE, Ipv6Targets.decide(Ipv6Targets.Iface(n, true), emptyList(), mapOf(n to false)))

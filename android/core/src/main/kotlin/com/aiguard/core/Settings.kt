@@ -152,6 +152,11 @@ data class GuardSettings(
     val extraAIPackages: List<String> = emptyList(),
     val subscription: SubscriptionInfo? = null,
     val subscriptionUpdateHours: Int = 12,
+    val hotspotProxy: Boolean = false,
+    val hotspotGuard: Boolean = false,
+    val shareLanProxy: Boolean = false,
+    /** 共享密码仅由守护进程生成，与探测及控制端口的凭据隔离 */
+    val lanProxyPassword: String = "",
 ) {
     /** 把越界的数值收回安全范围，防止界面或手改文件导致探测风暴或永不熔断 */
     fun sanitized(): GuardSettings {

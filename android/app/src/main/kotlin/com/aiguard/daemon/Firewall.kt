@@ -28,7 +28,23 @@ class Firewall(private val cnFile: File) {
         Hook(IPTABLES, IPTABLES_RESTORE, "nat", FirewallBuilder.DNS_CHAIN),
         Hook(IPTABLES, IPTABLES_RESTORE, "filter", FirewallBuilder.FWD_CHAIN, "FORWARD"),
         Hook(IP6TABLES, IP6TABLES_RESTORE, "filter", FirewallBuilder.FWD_CHAIN6, "FORWARD"),
+        Hook(IPTABLES, IPTABLES_RESTORE, "filter", FirewallBuilder.LAN_CHAIN, "INPUT"),
+        Hook(IP6TABLES, IP6TABLES_RESTORE, "filter", FirewallBuilder.LAN_CHAIN6, "INPUT"),
     )
+
+    /** 冷启动先拦住双栈转发，避免等待资源同步和大陆 IP 表加载 */
+    fun blockForwarding(): Boolean {
+        val policy = FirewallPolicy.Lockdown
+        val rules = listOf(
+            hooks[3] to FirewallBuilder.forward4(policy, context.hotspot),
+            hooks[4] to FirewallBuilder.forward6(policy, context.hotspot),
+        )
+        var ok = true
+        for ((hook, text) in rules) {
+            if (text == null || !Shell.run(hook.restore, "-w", "--noflush", stdin = text).ok || !ensureHook(hook)) ok = false
+        }
+        return ok
+    }
 
     /** 返回 false 表示有规则没能加载（此时只剩内核闸门一层） */
     fun apply(policy: FirewallPolicy, force: Boolean = false): Boolean {
@@ -40,12 +56,14 @@ class Firewall(private val cnFile: File) {
         if (!ensureCnChain()) errors.add("大陆 IP 链加载失败")
         val texts = listOf(
             hooks[0] to FirewallBuilder.filter4(policy, context),
-            hooks[1] to FirewallBuilder.filter6(policy),
+            hooks[1] to FirewallBuilder.filter6(policy, context.hotspot),
             hooks[2] to FirewallBuilder.nat4(policy, context),
-            hooks[3] to FirewallBuilder.forward4(policy),
-            hooks[4] to FirewallBuilder.forward6(policy),
+            hooks[3] to FirewallBuilder.forward4(policy, context.hotspot),
+            hooks[4] to FirewallBuilder.forward6(policy, context.hotspot),
+            hooks[5] to FirewallBuilder.lanInput(context.shareLanProxy, context.lanInterfaces),
+            hooks[6] to FirewallBuilder.lanInput(context.shareLanProxy, context.lanInterfaces, ipv6 = true),
         )
-        var changed = force || current == FirewallPolicy.None
+        var changed = force || current == FirewallPolicy.None || lastError != null
         for ((hook, text) in texts) {
             text ?: continue
             val key = "${hook.bin}:${hook.table}:${hook.chain}"
@@ -67,14 +85,16 @@ class Firewall(private val cnFile: File) {
     /** 核对各链仍挂在 OUTPUT/FORWARD 第一条（netd 重启或其他防火墙软件会改动），被挪走就重新挂上。返回问题描述 */
     fun verify(): String? {
         if (current == FirewallPolicy.None) return null
-        val broken = hooks.filter { !hookOnTop(it) }
+        val broken = hooks.filter {
+            !hookOnTop(it) || (it.parent != "OUTPUT" && !Shell.run(it.bin, "-w", "-S", it.chain, "1").ok)
+        }
         if (broken.isEmpty()) return null
         val names = broken.joinToString("、") { it.chain }
         // 链本身可能也被清空了，按当前策略强制重装
         applied.clear()
         cnLoadedSize = -1
-        apply(current, force = true)
-        return "防火墙挂载点被移除（$names），已重新挂载"
+        val repaired = apply(current, force = true)
+        return "防火墙挂载点或规则丢失（$names），" + if (repaired) "已重新挂载" else "修复失败"
     }
 
     fun teardown() {

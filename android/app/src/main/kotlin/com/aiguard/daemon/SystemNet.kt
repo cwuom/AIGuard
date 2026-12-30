@@ -13,29 +13,52 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.Socket
 
-/** 网卡与路由状态（每秒读一次，全是本地系统调用） */
+/** 网卡和路由状态共用一次 netd 策略路由快照，避免同一轮检测使用不同的网络角色 */
 object NetInspector {
-    data class Iface(val name: String, val ipv4: List<String>, val index: Int = 0)
+    data class Iface(
+        val name: String,
+        val ipv4: List<String>,
+        val index: Int = 0,
+        val isDownstream: Boolean = false,
+        val restricted: Boolean? = null,
+        val tetherUplink: Boolean = false,
+    )
 
     /** 不算物理网络的接口：回环、TUN（含本软件和其他 VPN）、虚拟网卡 */
     private val virtualPrefixes = listOf("lo", "tun", "dummy", "ifb", "p2p", "sit", "ip6tnl", "ip_vti", "ip6_vti", "gre", "erspan", "bond", "veth")
 
-    fun interfaces(): List<Iface> = runCatching {
-        NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
-            .filter { runCatching { it.isUp }.getOrDefault(false) }
-            .map { ni -> Iface(ni.name, ni.inetAddresses.toList().filterIsInstance<Inet4Address>().mapNotNull { it.hostAddress }, ni.index) }
-    }.getOrDefault(emptyList())
+    fun interfaces(): List<Iface> {
+        val active = runCatching {
+            NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+                .filter { runCatching { it.isUp }.getOrDefault(false) }
+                .map { ni -> Iface(ni.name, ni.inetAddresses.toList().filterIsInstance<Inet4Address>().mapNotNull { it.hostAddress }, ni.index) }
+        }.getOrDefault(emptyList())
+        if (active.none { isPhysical(it.name) }) return active
+        val rules = Shell.run("/system/bin/ip", "-4", "rule", "show", timeoutMs = 3000)
+        return classify(active, if (rules.ok) rules.out else "")
+    }
+
+    internal fun classify(active: List<Iface>, rules: String): List<Iface> {
+        val tables = Ipv6Targets.routeTables(active.associate { it.name to it.index })
+        val links = Ipv6Targets.tetherLinks(rules, tables)
+        val restricted = Ipv6Targets.parseRestricted(rules, tables)
+        return active.map {
+            it.copy(isDownstream = it.name in links.downstreams, tetherUplink = it.name in links.uplinks, restricted = restricted[it.name])
+        }
+    }
 
     fun isPhysical(name: String): Boolean = name != CoreRuntime.TUN_DEVICE && virtualPrefixes.none { name.startsWith(it) }
 
-    /** 物理网络指纹：网卡或 IPv4 地址变化即视为换网 */
+    private fun Iface.isUplink(): Boolean = !isDownstream && isPhysical(name) && ipv4.isNotEmpty()
+
+    /** 热点启停不代表上行换网，不能因此熔断并断开现有代理连接 */
     fun fingerprint(list: List<Iface>): String =
-        list.filter { isPhysical(it.name) && it.ipv4.isNotEmpty() }
+        list.filter { it.isUplink() }
             .sortedBy { it.name }.joinToString(";") { "${it.name}=${it.ipv4.sorted().joinToString(",")}" }
 
     /** 主网卡：Wi-Fi/有线优先，其次蜂窝 */
     fun primary(list: List<Iface>): String? {
-        val phys = list.filter { isPhysical(it.name) && it.ipv4.isNotEmpty() }
+        val phys = list.filter { it.isUplink() }
         return phys.firstOrNull { it.name.startsWith("wlan") || it.name.startsWith("eth") }?.name ?: phys.firstOrNull()?.name
     }
 
@@ -49,12 +72,8 @@ object NetInspector {
         return Regex("""\bdev (\S+)""").find(r.out)?.groupValues?.get(1)
     }
 
-    /** 各网卡是否只属于受限网络（IMS 等），没有蜂窝网卡时不必查 */
-    fun networkRestrictions(list: List<Iface>): Map<String, Boolean> {
-        if (list.none { Ipv6Targets.isCellular(it.name) }) return emptyMap()
-        val r = Shell.run("/system/bin/ip", "-4", "rule", "show", timeoutMs = 3000)
-        return if (r.ok) Ipv6Targets.parseRestricted(r.out, Ipv6Targets.routeTables(list.associate { it.name to it.index })) else emptyMap()
-    }
+    fun networkRestrictions(list: List<Iface>): Map<String, Boolean> =
+        list.mapNotNull { iface -> iface.restricted?.let { iface.name to it } }.toMap()
 
     /** 其他 TUN（VPN App、别的代理模块）会抢路由 */
     fun foreignTuns(list: List<Iface>): List<String> =
@@ -73,7 +92,11 @@ object Ipv6Probe {
  * 关闭真实网卡的 IPv6（sysctl disable_ipv6），关闭守护时按备份恢复。哪些网卡能关由 [Ipv6Targets] 判断；
  * 系统重连 Wi-Fi 时会把 IPv6 重新打开，所以由健康检查每秒调用 [enforce]（只读几个 /proc 文件）
  */
-class Ipv6Switch(private val backupFile: File) {
+class Ipv6Switch(
+    private val backupFile: File,
+    private val conf: (String) -> File = { File("/proc/sys/net/ipv6/conf/$it/disable_ipv6") },
+    private val persist: (File, String) -> Unit = ::writeAtomic,
+) {
     data class Result(val failed: List<String>, val skipped: Map<String, Ipv6Targets.Decision>)
 
     private val serializer = MapSerializer(String.serializer(), String.serializer())
@@ -83,53 +106,65 @@ class Ipv6Switch(private val backupFile: File) {
 
     val disabledCount: Int @Synchronized get() = backup.size
 
-    private fun conf(name: String) = File("/proc/sys/net/ipv6/conf/$name/disable_ipv6")
-
     /** restricted 见 [Ipv6Targets.parseRestricted] */
     @Synchronized
-    fun enforce(ifaces: List<Ipv6Targets.Iface>, restricted: Map<String, Boolean>): Result {
-        val failed = mutableListOf<String>()
+    fun enforce(
+        ifaces: List<Ipv6Targets.Iface>,
+        restricted: Map<String, Boolean>,
+        protectHotspot: Boolean = false,
+        disableUpstream: Boolean = true,
+    ): Result {
+        val failed = mutableSetOf<String>()
         val skipped = linkedMapOf<String, Ipv6Targets.Decision>()
         for (iface in ifaces) {
-            val decision = Ipv6Targets.decide(iface, ifaces, restricted)
+            val decision = Ipv6Targets.decide(iface, ifaces, restricted, protectHotspot, disableUpstream)
             when (decision) {
                 Ipv6Targets.Decision.IGNORE -> {}
                 Ipv6Targets.Decision.DISABLE -> if (!disable(iface.name)) failed.add(iface.name)
                 else -> {
-                    skipped[iface.name] = decision
-                    // 网卡被复用给纯 IPv6 或 IMS 网络了：先前关掉的要立刻恢复，否则断网或打不了电话
-                    restore(iface.name)
+                    if (decision != Ipv6Targets.Decision.RESTORE) skipped[iface.name] = decision
+                    if (!restore(iface.name)) failed.add(iface.name)
                 }
             }
         }
-        return Result(failed, skipped)
+        if (!disableUpstream) {
+            val active = ifaces.mapTo(mutableSetOf()) { it.name }
+            for (name in backup.keys - active) if (!restore(name)) failed.add(name)
+        }
+        return Result(failed.toList(), skipped)
     }
 
     private fun disable(name: String): Boolean {
         val f = conf(name)
-        val cur = runCatching { f.readText().trim() }.getOrNull() ?: return true
+        val cur = runCatching { f.readText().trim() }.getOrNull() ?: return !f.exists()
         if (cur == "1") return true
-        backup.putIfAbsent(name, cur)
-        save()
+        if (cur != "0") return false
+        if (name !in backup) {
+            backup[name] = cur
+            if (!save()) {
+                backup.remove(name)
+                return false
+            }
+        }
         return runCatching { f.writeText("1") }.isSuccess
     }
 
-    private fun restore(name: String) {
-        val value = backup.remove(name) ?: return
-        runCatching { conf(name).takeIf { it.exists() }?.writeText(value) }
-        save()
+    private fun restore(name: String): Boolean {
+        val value = backup[name] ?: return true
+        val f = conf(name)
+        if (f.exists() && runCatching { f.writeText(value) }.isFailure) return false
+        backup.remove(name)
+        if (save()) return true
+        backup[name] = value
+        return false
     }
 
     @Synchronized
     fun restoreAll() {
-        for ((name, value) in backup) runCatching { conf(name).takeIf { it.exists() }?.writeText(value) }
-        backup.clear()
-        save()
+        for (name in backup.keys.toList()) restore(name)
     }
 
-    private fun save() {
-        runCatching { writeAtomic(backupFile, AIGuardJson.encodeToString(serializer, backup)) }
-    }
+    private fun save(): Boolean = runCatching { persist(backupFile, AIGuardJson.encodeToString(serializer, backup)) }.isSuccess
 }
 
 /** 系统「私人 DNS」（DoT）会绕开 TUN 的 DNS 劫持：守护开启时关掉，关闭守护时恢复原设置 */

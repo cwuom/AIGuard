@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.serialization.SerializationException
 import java.io.IOException
 
 sealed interface DaemonState {
@@ -43,6 +44,8 @@ class GuardViewModel(app: Application) : AndroidViewModel(app) {
     val status: StateFlow<GuardStatus?> = _status.asStateFlow()
     private val _settings = MutableStateFlow<GuardSettings?>(null)
     val settings: StateFlow<GuardSettings?> = _settings.asStateFlow()
+    private val _settingsUnconfirmed = MutableStateFlow(false)
+    val settingsUnconfirmed: StateFlow<Boolean> = _settingsUnconfirmed.asStateFlow()
     private val _events = MutableStateFlow<List<GuardEvent>>(emptyList())
     val events: StateFlow<List<GuardEvent>> = _events.asStateFlow()
 
@@ -100,7 +103,7 @@ class GuardViewModel(app: Application) : AndroidViewModel(app) {
         } catch (e: IOException) {
             _daemon.value = DaemonState.Unreachable(e.message ?: "连接失败")
             controller = null
-        } catch (e: kotlinx.serialization.SerializationException) {
+        } catch (e: SerializationException) {
             _daemon.value = DaemonState.Unreachable("守护进程版本与 App 不兼容，请升级守护进程")
         }
     }
@@ -125,13 +128,18 @@ class GuardViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 统一执行控制请求：失败时弹出原因，成功时用返回的状态刷新界面 */
     private fun act(label: String, req: IpcRequest, success: String? = null, after: (IpcResponse) -> Unit = {}) {
-        if (_busy.value != null) return
+        if (!_busy.compareAndSet(null, label)) {
+            if (req is IpcRequest.UpdateSettings) _messages.tryEmit("正在执行其他操作，本次设置未保存，请稍后重试")
+            return
+        }
         viewModelScope.launch {
-            _busy.value = label
+            var confirmed = false
             try {
                 val r = client.request(req, timeoutMs = 60_000)
                 r.status?.let { _status.value = it }
-                r.settings?.let { _settings.value = it }
+                if (r.settings != null || req is IpcRequest.UpdateSettings) _settings.value = r.settings
+                // 硬件设置需要等待共享停止，实时状态会持续提示，恢复后自动清除
+                confirmed = r.settings != null && (r.ok || (r.error != null && r.error == r.status?.tetherIssue))
                 if (r.ok) {
                     success?.let { _messages.tryEmit(it) }
                     after(r)
@@ -141,8 +149,15 @@ class GuardViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: IOException) {
+                // 请求可能已到达守护进程，下一轮重新读取，避免用过期设置覆盖已保存的开关
+                if (req is IpcRequest.UpdateSettings) _settings.value = null
                 _messages.tryEmit("$label 失败：${e.message}")
+            } catch (e: SerializationException) {
+                if (req is IpcRequest.UpdateSettings) _settings.value = null
+                _messages.tryEmit("无法确认操作结果，请检查守护进程版本")
             } finally {
+                // 配置可以已保存但重载失败，界面需要持续提醒，不能只弹一次错误
+                if (req is IpcRequest.UpdateSettings) _settingsUnconfirmed.value = !confirmed
                 _busy.value = null
             }
         }
@@ -152,9 +167,8 @@ class GuardViewModel(app: Application) : AndroidViewModel(app) {
         val cur = _settings.value ?: return
         val next = transform(cur)
         if (next == cur) return
-        // 先乐观更新，失败时守护进程返回的设置会覆盖回来
-        _settings.value = next
-        act("保存设置", IpcRequest.UpdateSettings(next))
+        // 开关只显示守护进程确认的值，共享密码也由守护进程管理
+        act("保存设置", IpcRequest.UpdateSettings(next.copy(lanProxyPassword = "")))
     }
 
     fun importSubscription(url: String) = act("导入", IpcRequest.ImportSubscription(url.trim()), "已导入")
@@ -187,6 +201,7 @@ class GuardViewModel(app: Application) : AndroidViewModel(app) {
                 if (r.ok) {
                     _messages.tryEmit("守护进程已安装，开机会自动启动")
                     _settings.value = null
+                    _settingsUnconfirmed.value = false
                     controller = null
                     _daemon.value = DaemonState.Checking
                 }
