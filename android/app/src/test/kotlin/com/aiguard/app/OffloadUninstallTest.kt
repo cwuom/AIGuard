@@ -59,9 +59,14 @@ class OffloadUninstallTest {
 
     @Test
     fun missingApkRestoresAbsentAndNumericValuesBeforeCleanup() {
-        for (original in listOf("null", "0", "1", "-7", "-2147483648", "2147483647")) {
+        val originals = listOf(
+            "null", "0", "1", "-7", "-2147483648", "2147483647",
+            "000000000000", "-000000000000", "000000000089", "-000000000089",
+            "0002147483647", "-0002147483648", "0".repeat(512) + "9",
+        )
+        for (original in originals) {
             val result = simulate(original, purge = original == "null")
-            assertTrue(result.output, result.ok)
+            assertTrue("original=$original\n${result.output}", result.ok)
             assertEquals(original, result.value.readText())
             assertFalse(result.backup.exists())
             assertFalse(result.pending.exists())
@@ -78,12 +83,27 @@ class OffloadUninstallTest {
 
     @Test
     fun invalidBackupsCannotChangeSettingsOrBePurged() {
-        for (original in listOf("", "-", "null\n", "0\n1", "0\u0000", "0x10", "1;true", "2147483648", "-2147483649")) {
+        val invalid = listOf(
+            "", "-", "null\n", "0\n1", "0\u0000", "0x10", "1;true", "2147483648", "-2147483649",
+            "0002147483648", "-0002147483649", "00010000000000", "0000000000001;true",
+            "-0000000000009\n", "000000000000-1", "+000000000001", "000000000000\$(true)",
+            "0".repeat(524_288),
+        )
+        for (original in invalid) {
             val result = simulate(original, purge = true)
             assertFalse(result.output, result.ok)
             assertEquals("1", result.value.readText())
             assertEquals(original, result.backup.readText())
         }
+    }
+
+    @Test
+    fun numericallyEqualReadbackMustMatchTheOriginalText() {
+        val original = "000000000001"
+        val result = simulate(original, purge = true, failure = "stale")
+        assertFalse(result.output, result.ok)
+        assertEquals(original, result.backup.readText())
+        assertTrue(result.pending.exists())
     }
 
     @Test

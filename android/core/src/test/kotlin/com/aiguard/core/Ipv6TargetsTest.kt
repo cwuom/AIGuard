@@ -111,6 +111,39 @@ class Ipv6TargetsTest {
     }
 
     @Test
+    fun hotspotRulesPreserveTheActualDualStackUplinkForNativeTethering() {
+        val mobile = "rmnet_data2"
+        val restricted = mapOf(mobile to false)
+        for (ap in listOf("ap0", "swlan0", "softap0", "br_softap0", "wlan_ap0", "wlan1")) {
+            val tables = Ipv6Targets.routeTables(mapOf(ap to 4, mobile to 7, "wlan0" to 8))
+            val links = Ipv6Targets.tetherLinks("21000: from all iif $ap lookup 1007", tables)
+            assertEquals(ap, setOf(ap), links.downstreams)
+            assertEquals(ap, setOf(mobile), links.uplinks)
+            val upstream = Ipv6Targets.Iface(mobile, hasIPv4 = true, tetherUplink = mobile in links.uplinks)
+            val all = listOf(upstream, Ipv6Targets.Iface(ap, hasIPv4 = true, isDownstream = true))
+            assertEquals(ap, Decision.RESTORE, Ipv6Targets.decide(upstream, all, restricted))
+            assertEquals(ap, Decision.DISABLE, Ipv6Targets.decide(upstream, all, restricted, protectHotspot = true))
+            val wifi = Ipv6Targets.tetherLinks("21000: from all iif $ap lookup wlan0", tables)
+            assertEquals(ap, setOf("wlan0"), wifi.uplinks)
+        }
+    }
+
+    @Test
+    fun dedicatedHotspotDoesNotImplyAnUplinkWithoutAValidForwardingRule() {
+        val tables = Ipv6Targets.routeTables(mapOf("ap0" to 4, "wlan0" to 5, "unknown0" to 6, "aiguard" to 7))
+        val rules = """
+            21000: from all iif unknown0 lookup wlan0
+            21000: from all iif swlan0 lookup wlan0
+            21000: from all iif ap0 lookup unknown0
+            21000: from all iif ap0 lookup 1007
+            21000: from all iif ap0 lookup rmnet_data0
+        """.trimIndent()
+        val links = Ipv6Targets.tetherLinks(rules, tables)
+        assertEquals(setOf("ap0"), links.downstreams)
+        assertTrue(links.uplinks.isEmpty())
+    }
+
+    @Test
     fun downstreamAndHostIpv6ControlsAreIndependent() {
         val client = Ipv6Targets.Iface("wlan1", true, isDownstream = true)
         val upstream = Ipv6Targets.Iface("wlan0", true)

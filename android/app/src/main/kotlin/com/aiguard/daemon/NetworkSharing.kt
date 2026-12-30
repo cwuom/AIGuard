@@ -4,17 +4,17 @@ import com.aiguard.core.FirewallBuilder
 import com.aiguard.core.FirewallContext
 import com.aiguard.core.GuardSettings
 import com.aiguard.core.HotspotPolicy
-import com.aiguard.core.Ports
-import java.io.File
 
 /** 热点增减只更新入口白名单，避免为了换一个监听地址重载整份配置 */
 internal class NetworkSharing {
     private var interfaces = emptyList<String>()
     private var listenerMayExist = false
+    private var listenerOwned = false
     var listenerMissing = false
         private set
-    var addresses = emptyList<String>()
-        private set
+    private var addresses = emptyList<String>()
+    val verifiedAddresses: List<String>
+        get() = if (listenerOwned) addresses else emptyList()
 
     fun observe(active: List<NetInspector.Iface>) {
         val lan = active.filter { FirewallBuilder.isLanInterface(it.name) }
@@ -25,11 +25,9 @@ internal class NetworkSharing {
         addresses = lan.values.flatten().distinct()
     }
 
-    /** mihomo 可能在端口占用时仍返回重载成功，只核对本机监听表，不向未知服务发密码 */
-    fun checkListener(enabled: Boolean, tables: List<File> = socketTables) {
-        listenerMissing = enabled && tables.none { file ->
-            runCatching { file.useLines { lines -> lines.any(::isListener) } }.getOrDefault(false)
-        }
+    fun checkListener(enabled: Boolean, owned: Boolean) {
+        listenerOwned = enabled && owned
+        listenerMissing = enabled && !owned
     }
 
     fun context(appUid: Int?, settings: GuardSettings, ready: Boolean, preserveTun: Boolean = false): FirewallContext {
@@ -39,22 +37,11 @@ internal class NetworkSharing {
             appUid = appUid,
             hotspot = HotspotPolicy(settings.hotspotProxy && (ready || preserveTun), settings.hotspotGuard),
             shareLanProxy = listenerMayExist,
-            lanInterfaces = if (settings.shareLanProxy && ready && !listenerMissing) interfaces else emptyList(),
+            lanInterfaces = if (settings.shareLanProxy && ready && listenerOwned) interfaces else emptyList(),
         )
     }
 
     companion object {
-        private val socketTables = listOf(File("/proc/net/tcp"), File("/proc/net/tcp6"))
-        private val whitespace = Regex("""\s+""")
-
-        internal fun isListener(row: String): Boolean {
-            val fields = row.trim().split(whitespace, limit = 9)
-            if (fields.size < 8 || fields[3] != "0A" || fields[7] != "0") return false
-            val address = fields[1].substringBefore(':')
-            return (address.length == 8 || address.length == 32) && address.all { it == '0' } &&
-                fields[1].substringAfter(':').toIntOrNull(16) == Ports.LAN_PROXY
-        }
-
         fun withPassword(request: GuardSettings, previous: GuardSettings): GuardSettings {
             val password = when {
                 !request.shareLanProxy -> ""

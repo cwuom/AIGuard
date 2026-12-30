@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.aiguard.core.GroupName
+import com.aiguard.core.GuardPhase
 import com.aiguard.core.GuardEvent
 import com.aiguard.core.GuardSettings
 import com.aiguard.core.GuardStatus
@@ -34,6 +35,14 @@ sealed interface DaemonState {
     data object Connected : DaemonState
 }
 
+/** 只有同一次读取返回的设置和运行状态都已确认，才解除上次更新的警告 */
+internal fun IpcResponse.confirmsSettings(expected: GuardSettings): Boolean {
+    val current = status ?: return false
+    if (!ok || settings != expected || current.tetherIssue != null) return false
+    if (!expected.enabled) return current.phase == GuardPhase.DISABLED && !current.coreRunning
+    return current.coreRunning && (current.phase == GuardPhase.PROTECTED || current.phase == GuardPhase.TRIPPED)
+}
+
 class GuardViewModel(app: Application) : AndroidViewModel(app) {
     private val client = DaemonClient(app)
     private val installer = RootInstaller(app, client)
@@ -57,6 +66,7 @@ class GuardViewModel(app: Application) : AndroidViewModel(app) {
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val messages: SharedFlow<String> = _messages.asSharedFlow()
 
+    private var actionRevision = 0L
     private var eventsCursor = 0
     private var eventsGeneration: String? = null
     private var controller: MihomoApi? = null
@@ -89,14 +99,18 @@ class GuardViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         try {
+            val revision = actionRevision
             val r = client.request(IpcRequest.Status, timeoutMs = 5000)
+            if (revision != actionRevision) return
             if (!r.ok && r.error?.startsWith("认证失败") == true) {
                 _daemon.value = DaemonState.AuthFailed
                 return
             }
             r.status?.let { _status.value = it }
             _daemon.value = DaemonState.Connected
-            if (_settings.value == null) client.request(IpcRequest.GetSettings).settings?.let { _settings.value = it }
+            if (_busy.value == null && (_settings.value == null || _settingsUnconfirmed.value)) {
+                refreshSettings(revision)
+            }
             if (withEvents) loadEvents()
         } catch (e: CancellationException) {
             throw e
@@ -105,6 +119,18 @@ class GuardViewModel(app: Application) : AndroidViewModel(app) {
             controller = null
         } catch (e: SerializationException) {
             _daemon.value = DaemonState.Unreachable("守护进程版本与 App 不兼容，请升级守护进程")
+        }
+    }
+
+    private suspend fun refreshSettings(revision: Long) {
+        val response = client.request(IpcRequest.GetSettings)
+        val saved = response.settings ?: return
+        if (revision != actionRevision || _busy.value != null || !response.ok) return
+        val expected = _settings.value ?: saved
+        _settings.value = saved
+        if (response.confirmsSettings(expected)) {
+            _status.value = response.status
+            _settingsUnconfirmed.value = false
         }
     }
 
@@ -132,6 +158,7 @@ class GuardViewModel(app: Application) : AndroidViewModel(app) {
             if (req is IpcRequest.UpdateSettings) _messages.tryEmit("正在执行其他操作，本次设置未保存，请稍后重试")
             return
         }
+        actionRevision++
         viewModelScope.launch {
             var confirmed = false
             try {
@@ -189,6 +216,7 @@ class GuardViewModel(app: Application) : AndroidViewModel(app) {
     fun installDaemon() {
         if (_busy.value != null) return
         viewModelScope.launch {
+            actionRevision++
             _busy.value = "安装守护进程"
             try {
                 val root = installer.checkRoot()
@@ -214,6 +242,7 @@ class GuardViewModel(app: Application) : AndroidViewModel(app) {
     fun uninstallDaemon(purge: Boolean) {
         if (_busy.value != null) return
         viewModelScope.launch {
+            actionRevision++
             _busy.value = "卸载守护进程"
             try {
                 val r = installer.uninstall(purge)

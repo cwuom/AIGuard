@@ -1,7 +1,72 @@
+import Foundation
 import Testing
 @testable import AIGuardCore
 
 struct CoreConfigurationTests {
+    @Test func onlyCurrentLoginMayCommitItsDeadline() {
+        var state = CoreConfigurationState()
+        let until = Date(timeIntervalSince1970: 300)
+        let first = state.begin(loginUntil: until)
+        state.confirm(first)
+        let newer = state.begin(loginUntil: until.addingTimeInterval(60))
+        state.confirm(newer)
+        #expect(state.takeLoginDeadline(first) == nil)
+        #expect(state.takeLoginDeadline(newer) == until.addingTimeInterval(60))
+        #expect(state.pendingLoginUntil == nil)
+    }
+
+    @Test func failedCancelledAndSupersededLoginDoNotSurviveRetry() {
+        var state = CoreConfigurationState()
+        let until = Date(timeIntervalSince1970: 300)
+        let first = state.begin(loginUntil: until)
+        state.fail(first, message: "写入失败")
+        #expect(state.pendingLoginUntil == nil)
+        _ = state.begin(loginUntil: until)
+        state.cancel()
+        #expect(state.pendingLoginUntil == nil)
+        _ = state.begin(loginUntil: until)
+        let retry = state.begin()
+        state.confirm(retry)
+        #expect(state.takeLoginDeadline(retry) == nil)
+    }
+
+    @Test func gateCompletionRequiresLiveConfirmedCore() {
+        var state = CoreConfigurationState()
+        let attempt = state.begin()
+        #expect(!state.isConfirmed(attempt, coreRunning: true, apiUp: true))
+        state.confirm(attempt)
+        #expect(state.isConfirmed(attempt, coreRunning: true, apiUp: true))
+        #expect(!state.isConfirmed(attempt, coreRunning: false, apiUp: true))
+        #expect(!state.isConfirmed(attempt, coreRunning: true, apiUp: false))
+        state.fail(attempt, message: "内核已退出")
+        #expect(state.policyOverride == .lockdown)
+        #expect(!state.isConfirmed(attempt, coreRunning: true, apiUp: true))
+    }
+
+    @Test func staleGateCompletionCannotConfirmNewerFailureOrSuccess() {
+        var state = CoreConfigurationState()
+        let old = state.begin()
+        state.confirm(old)
+        let replacement = state.begin()
+        #expect(!state.isConfirmed(old, coreRunning: true, apiUp: true))
+        state.fail(replacement, message: "配置写入失败")
+        #expect(!state.isConfirmed(old, coreRunning: true, apiUp: true))
+        let retry = state.begin()
+        state.confirm(retry)
+        state.fail(old, message: "旧请求超时")
+        #expect(!state.isConfirmed(old, coreRunning: true, apiUp: true))
+        #expect(state.isConfirmed(retry, coreRunning: true, apiUp: true))
+    }
+
+    @Test func cancellingDuringGateApplicationInvalidatesConfirmation() {
+        var state = CoreConfigurationState()
+        let attempt = state.begin()
+        state.confirm(attempt)
+        state.cancel()
+        #expect(!state.isConfirmed(attempt, coreRunning: true, apiUp: true))
+        #expect(state.confirmedRevision == nil)
+    }
+
     @Test func failureOverridesHealthyStatusAndPermissiveFirewallUntilRecovery() {
         var state = CoreConfigurationState()
         let initial = state.begin()

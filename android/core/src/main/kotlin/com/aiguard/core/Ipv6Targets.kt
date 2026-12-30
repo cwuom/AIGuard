@@ -50,7 +50,9 @@ object Ipv6Targets {
         val uplinks = mutableSetOf<String>()
         for (line in ipRule.lineSequence()) {
             val (input, table) = tetherRule.matchEntire(line)?.destructured ?: continue
-            if (input !in active || tetherPrefixes.none { input.startsWith(it) }) continue
+            if (input !in active) continue
+            // 专用 AP 已确定是下游，仍要读取它的转发规则才能保留实际共享的上游 IPv6
+            if (input !in downstreams && tetherPrefixes.none { input.startsWith(it) }) continue
             val target = tables[table] ?: table
             // 纯 IPv6 上游的 IPv4 流量可能交给 464XLAT 对应的 v4- 接口
             val output = target.removePrefix("v4-")

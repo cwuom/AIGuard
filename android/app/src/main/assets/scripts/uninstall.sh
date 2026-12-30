@@ -38,7 +38,8 @@ restore_tether_offload() {
   [ -e "$backup" ] || return 0
   [ -f "$backup" ] && [ ! -L "$backup" ] || return 1
   bytes=$(wc -c < "$backup") || return 1
-  [ "$bytes" -ge 1 ] && [ "$bytes" -le 11 ] || return 1
+  # 允许任意前导零，但不读取超过 16 KiB 页设备单参数上限的异常备份
+  [ "$bytes" -ge 1 ] && [ "$bytes" -le 524287 ] || return 1
   original=$(cat "$backup") || return 1
   # 命令替换会吞掉尾部换行，不能把损坏的备份当作合法值
   [ "${#original}" -eq "$bytes" ] || return 1
@@ -50,6 +51,8 @@ restore_tether_offload() {
     case "$digits" in ''|*[!0-9]*) return 1 ;; esac
     limit=2147483647
     [ "$digits" = "$original" ] || limit=2147483648
+    # 只对范围检查去掉前导零，避免 shell 按八进制解析，写入和回读仍使用原文
+    digits=$(printf '%s\n' "$digits" | sed 's/^0*//') || return 1
     [ "${#digits}" -le 10 ] || return 1
     if [ "${#digits}" -eq 10 ] && [ "$digits" \> "$limit" ]; then return 1; fi
     /system/bin/settings put global "$key" "$original" || return 1

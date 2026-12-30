@@ -24,6 +24,28 @@ class CoreProcess(private val binary: File, private val home: File, private val 
     /** 当前内核的 pid（Android 的 Process 没有公开 pid，按可执行文件路径从 /proc 找） */
     fun pids(): Set<Int> = Procs.list().filter { it.uid == 0 && it.argv.firstOrNull() == binary.path }.map { it.pid }.toSet()
 
+    private val lanListener = LanListener()
+    private var listenerProcess: Process? = null
+    private var listenerPid: Int? = null
+
+    /** 只认当前守护进程启动的子进程，避免把上一次运行留下的同名内核当成当前内核 */
+    @Synchronized
+    internal fun ownsLanListener(): Boolean {
+        val current = process?.takeIf { it.isAlive } ?: return false
+        if (listenerProcess !== current || listenerPid == null) {
+            listenerProcess = current
+            listenerPid = pids().singleOrNull { pid ->
+                runCatching {
+                    File("/proc/$pid/status").useLines { lines ->
+                        lines.firstOrNull { it.startsWith("PPid:") }?.substringAfter(':')?.trim()?.toIntOrNull() == Os.getpid()
+                    }
+                }.getOrDefault(false)
+            }
+        }
+        val pid = listenerPid ?: return false
+        return lanListener.ownedBy(File("/proc/$pid/fd")) && process === current && current.isAlive
+    }
+
     fun version(): String? {
         val r = Shell.run(binary.path, "-v", timeoutMs = 5000)
         if (!r.ok) return null

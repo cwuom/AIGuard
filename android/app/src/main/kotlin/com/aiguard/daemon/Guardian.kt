@@ -311,8 +311,7 @@ class Guardian(private val selfPackage: String, private val version: String) {
                 return
             }
             configApplyPending = false
-            sharing.checkListener(settings.shareLanProxy)
-            if (sharing.listenerMissing) log(EventLevel.WARNING, LAN_PORT_ERROR)
+            refreshLanListener()
             transitionEnded = true
             coreTransitions--
             applyProtection()
@@ -322,8 +321,21 @@ class Guardian(private val selfPackage: String, private val version: String) {
         }
     }
 
+    private suspend fun refreshLanListener() {
+        val enabled = settings.enabled && settings.shareLanProxy
+        val revision = epoch
+        val owned = enabled && apiUp && withContext(Dispatchers.IO) { core.ownsLanListener() }
+        if (revision != epoch || enabled != (settings.enabled && settings.shareLanProxy)) return
+        val missing = sharing.listenerMissing
+        sharing.checkListener(enabled, owned)
+        if (missing == sharing.listenerMissing) return
+        if (sharing.listenerMissing) log(EventLevel.WARNING, LAN_PORT_ERROR)
+        else if (owned) log(EventLevel.INFO, "已确认局域网代理监听，恢复共享")
+    }
+
     private fun coreExited(code: Int) {
         apiUp = false
+        sharing.checkListener(settings.enabled && settings.shareLanProxy, owned = false)
         epoch++
         if (!wantCore) return
         core.noteRestart()
@@ -379,8 +391,7 @@ class Guardian(private val selfPackage: String, private val version: String) {
                 startCore()
             }
             appliedGates.clear()
-            sharing.checkListener(settings.shareLanProxy && apiUp)
-            if (sharing.listenerMissing) log(EventLevel.WARNING, LAN_PORT_ERROR)
+            refreshLanListener()
             transitionEnded = true
             coreTransitions--
             applyProtection()
@@ -691,6 +702,12 @@ class Guardian(private val selfPackage: String, private val version: String) {
 
         val ifaces = withContext(Dispatchers.IO) { NetInspector.interfaces() }
         sharing.observe(ifaces)
+        // 控制口可能先于共享端口就绪，迟到的监听也应恢复，端口易主时立即撤销入口
+        if (coreTransitions == 0 && settings.shareLanProxy) {
+            val missing = sharing.listenerMissing
+            refreshLanListener()
+            if (missing != sharing.listenerMissing) applyProtection()
+        }
         tunInterface = NetInspector.tunInterface(ifaces)
         val routeIface = if (tunInterface != null) NetInspector.routeInterface(appUid ?: 10000) else null
         // 进程死了立刻判定；进程活着时控制接口要连续 2 次失败才算内核故障，避免一次抖动就熔断
@@ -1118,7 +1135,10 @@ class Guardian(private val selfPackage: String, private val version: String) {
     suspend fun handle(req: IpcRequest): IpcResponse = withContext(ctx) {
         when (req) {
             IpcRequest.Status -> IpcResponse(status = snapshotStatus())
-            IpcRequest.GetSettings -> IpcResponse(settings = settings)
+            IpcRequest.GetSettings -> IpcResponse(
+                settings = settings,
+                status = if (updates.isLocked || coreTransitions != 0) null else snapshotStatus(),
+            )
             is IpcRequest.UpdateSettings -> {
                 // 设置已落盘但规则没能生效时必须告诉界面，否则用户以为新名单已经在保护
                 val error = updates.withLock { updateSettings(req.settings) }
@@ -1306,7 +1326,9 @@ class Guardian(private val selfPackage: String, private val version: String) {
             nodeCount = nodeCount,
             updatedAt = wallNow,
             tetherIssue = offload.issue ?: hotspotIpv6Issue,
-            lanAddresses = if (settings.enabled && settings.shareLanProxy && !sharing.listenerMissing) sharing.addresses else emptyList(),
+            lanAddresses = if (settings.enabled && settings.shareLanProxy && apiUp && coreTransitions == 0 && !firewallFailing) {
+                sharing.verifiedAddresses
+            } else emptyList(),
         )
     }
 
@@ -1335,7 +1357,7 @@ class Guardian(private val selfPackage: String, private val version: String) {
     // endregion
 
     companion object {
-        private const val LAN_PORT_ERROR = "局域网代理未监听，请检查 7890 端口是否被占用后重启内核"
+        private const val LAN_PORT_ERROR = "无法确认当前内核监听 7890 端口，将自动重试。请检查端口是否被占用"
         const val PROBE_URL = "http://cp.cloudflare.com/generate_204"
         /**
          * 机场面板按 UA 选订阅模板：带 clash.meta 的 UA 会被一些机场当成旧客户端，下发已下线的旧线路（域名 NXDOMAIN，
