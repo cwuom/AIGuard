@@ -41,7 +41,11 @@ class ScriptsContractTest {
     @Test
     fun uninstallFallbackRemovesEveryChain() {
         val u = script("uninstall.sh")
-        for (c in listOf(FirewallBuilder.CHAIN, FirewallBuilder.CHAIN6, FirewallBuilder.DNS_CHAIN, FirewallBuilder.CN_CHAIN, FirewallBuilder.FWD_CHAIN, FirewallBuilder.FWD_CHAIN6)) {
+        val chains = listOf(
+            FirewallBuilder.CHAIN, FirewallBuilder.CHAIN6, FirewallBuilder.DNS_CHAIN, FirewallBuilder.CN_CHAIN,
+            FirewallBuilder.FWD_CHAIN, FirewallBuilder.FWD_CHAIN6, FirewallBuilder.LAN_CHAIN, FirewallBuilder.LAN_CHAIN6,
+        )
+        for (c in chains) {
             assertTrue("卸载兜底必须拆掉 $c", u.contains(c))
         }
         assertTrue("转发链挂在 FORWARD 上，卸载兜底要从 FORWARD 摘掉", u.contains("-D FORWARD -j"))

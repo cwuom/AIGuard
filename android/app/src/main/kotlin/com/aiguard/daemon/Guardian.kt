@@ -8,7 +8,6 @@ import com.aiguard.core.CoreRuntime
 import com.aiguard.core.EventLevel
 import com.aiguard.core.ExitStatus
 import com.aiguard.core.FirewallBuilder
-import com.aiguard.core.FirewallContext
 import com.aiguard.core.FirewallPolicy
 import com.aiguard.core.FuseConfig
 import com.aiguard.core.FuseEngine
@@ -45,6 +44,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
@@ -72,6 +73,10 @@ class Guardian(private val selfPackage: String, private val version: String) {
     private val api: MihomoApi
     private val fetcher: ProxiedFetcher
     private val firewall = Firewall(Paths.cnTable)
+    private val sharing = NetworkSharing()
+    private val updates = Mutex()
+    private val offload = OffloadMonitor(desired = { settings.enabled && settings.hotspotGuard })
+    private var hotspotIpv6Issue: String? = null
     private val core = CoreProcess(Paths.mihomo, Paths.coreHome, Paths.coreConfig, Paths.logs)
     private val ipv6Switch = Ipv6Switch(File(Paths.state, "ipv6.json"))
     private val privateDns = PrivateDnsLock(File(Paths.state, "private_dns.json"))
@@ -97,7 +102,8 @@ class Guardian(private val selfPackage: String, private val version: String) {
     private var nodeCount: Int? = null
 
     /** 单调时钟（elapsedRealtime，深睡眠也计时） */
-    private var captiveUntil: Long? = null
+    private val login = CaptiveLogin(::mono, ::snapshotStatus, ::reloadLogin)
+    private val captiveUntil get() = login.until
     private var apiFailures = 0
     private var wantCore = false
     private var nextRestartAt: Long? = null
@@ -125,6 +131,7 @@ class Guardian(private val selfPackage: String, private val version: String) {
     /** 内核启动/重载进行中（可嵌套）：这期间闸门回读不可信，不允许确认放行 TUN */
     private var coreTransitions = 0
     private var configApplyPending = false
+    private var addingLanListener = false
     private var firewallFailing = false
     private var lastAIScan: Long? = null
     private var tunLostSince: Long? = null
@@ -158,7 +165,8 @@ class Guardian(private val selfPackage: String, private val version: String) {
     init {
         Paths.ensureDirs()
         val loaded = runCatching { AIGuardJson.decodeFromString(GuardSettings.serializer(), Paths.settings.readText()) }.getOrNull()
-        settings = (loaded ?: GuardSettings()).sanitized()
+        val initial = (loaded ?: GuardSettings()).sanitized()
+        settings = NetworkSharing.withPassword(initial, initial)
         val secrets = runCatching { AIGuardJson.decodeFromString(RuntimeSecrets.serializer(), Paths.runtime.readText()) }.getOrNull()
             ?: RuntimeSecrets(Secrets.random(), Secrets.random()).also {
                 runCatching { writeAtomic(Paths.runtime, AIGuardJson.encodeToString(RuntimeSecrets.serializer(), it)) }
@@ -211,7 +219,11 @@ class Guardian(private val selfPackage: String, private val version: String) {
     private suspend fun boot() {
         bootedAt = mono()
         // 先上防火墙再启动内核：启动阶段默认熔断，内核还没起来时只放行大陆
-        firewall.context = FirewallContext(appUid = appUid)
+        firewall.context = sharing.context(appUid, settings, ready = false)
+        if (settings.enabled && settings.hotspotGuard) {
+            if (!firewall.blockForwarding()) log(EventLevel.CRITICAL, "启动时未能先挂载热点保护，将随完整规则重试")
+            syncOffload()
+        }
         try {
             val changed = withContext(Dispatchers.IO) { AssetSync.sync(Paths.apk) }
             if (changed.isNotEmpty()) Log.write("[info] 已从 APK 同步：${changed.joinToString()}")
@@ -228,7 +240,8 @@ class Guardian(private val selfPackage: String, private val version: String) {
         firewall.apply(desiredPolicy(), force = true)
         applyProtection()
         syncSystemNetwork()
-        val ifaces = NetInspector.interfaces()
+        val ifaces = withContext(Dispatchers.IO) { NetInspector.interfaces() }
+        sharing.observe(ifaces)
         lastFingerprint = NetInspector.fingerprint(ifaces)
         primaryInterface = NetInspector.primary(ifaces)
         if (settings.enabled) startCore()
@@ -256,17 +269,25 @@ class Guardian(private val selfPackage: String, private val version: String) {
             gateGeneration++
             appliedGates.clear()
             try {
+                if (settings.shareLanProxy && firewallFailing) throw IOException("局域网入口防火墙未就绪")
                 core.writeConfig(buildYaml())
             } catch (e: IOException) {
                 lastError = e.message
                 log(EventLevel.CRITICAL, "配置生成失败：${e.message}")
-                if (!Paths.coreConfig.isFile) return
+                // 旧配置可能仍向局域网共享端口或接管热点，不能用于回退
+                configApplyPending = true
+                applyProtection()
+                nextRestartAt = mono() + 5000
+                return
             }
             try {
                 core.start()
+                apiUp = false
                 coreStartedAt = mono()
                 appliedGates.clear()
             } catch (e: IOException) {
+                configApplyPending = true
+                applyProtection()
                 lastError = "内核启动失败：${e.message}"
                 log(EventLevel.CRITICAL, lastError!!)
                 nextRestartAt = mono() + restartBackoffMs
@@ -280,6 +301,18 @@ class Guardian(private val selfPackage: String, private val version: String) {
                 }
                 delay(150)
             }
+            if (!apiUp || !core.isRunning) {
+                if (!wantCore || !settings.enabled) return
+                configApplyPending = true
+                applyProtection()
+                core.stop()
+                apiUp = false
+                nextRestartAt = mono() + restartBackoffMs
+                log(EventLevel.CRITICAL, "内核未确认新配置，保持拦截并等待重试")
+                return
+            }
+            configApplyPending = false
+            refreshLanListener()
             transitionEnded = true
             coreTransitions--
             applyProtection()
@@ -289,8 +322,21 @@ class Guardian(private val selfPackage: String, private val version: String) {
         }
     }
 
+    private suspend fun refreshLanListener() {
+        val enabled = settings.enabled && settings.shareLanProxy
+        val revision = epoch
+        val owned = enabled && apiUp && withContext(Dispatchers.IO) { core.ownsLanListener() }
+        if (revision != epoch || enabled != (settings.enabled && settings.shareLanProxy)) return
+        val missing = sharing.listenerMissing
+        sharing.checkListener(enabled, owned)
+        if (missing == sharing.listenerMissing) return
+        if (sharing.listenerMissing) log(EventLevel.WARNING, LAN_PORT_ERROR)
+        else if (owned) log(EventLevel.INFO, "已确认局域网代理监听，恢复共享")
+    }
+
     private fun coreExited(code: Int) {
         apiUp = false
+        sharing.checkListener(settings.enabled && settings.shareLanProxy, owned = false)
         epoch++
         if (!wantCore) return
         core.noteRestart()
@@ -301,9 +347,10 @@ class Guardian(private val selfPackage: String, private val version: String) {
         restartBackoffMs = minOf(restartBackoffMs * 2, 30_000)
     }
 
-    /** 配置相关设置变化后重载；重载失败则整体重启内核。返回 false 表示新配置没能写出，内核仍在用旧规则 */
-    private suspend fun reloadCore(reason: String): Boolean {
+    /** 配置无法写入时停止旧内核，避免继续使用过期的直连规则 */
+    private suspend fun reloadCore(reason: String, addListenerOnly: Boolean = false): Boolean {
         if (!wantCore) return true
+        addingLanListener = addListenerOnly
         coreTransitions++
         var transitionEnded = false
         try {
@@ -314,28 +361,45 @@ class Guardian(private val selfPackage: String, private val version: String) {
             appliedGates.clear()
             applyProtection()
             try {
+                if (settings.shareLanProxy && firewallFailing) throw IOException("局域网入口防火墙未就绪")
                 core.writeConfig(buildYaml())
             } catch (e: IOException) {
                 lastError = e.message
                 log(EventLevel.CRITICAL, "新配置未生效：${e.message}")
                 configApplyPending = true
+                engine.coreRestarted(mono())
+                applyProtection()
+                core.stop()
+                apiUp = false
+                nextRestartAt = mono() + 5000
                 return false
             }
-            configApplyPending = false
-            if (core.isRunning && api.reloadConfig(Paths.coreConfig.path)) {
+            val generation = gateGeneration
+            val loaded = core.isRunning && api.reloadConfig(Paths.coreConfig.path)
+            // 只新增入站时路由策略没变，清空连接会打断热点和本机的长连接
+            val ready = loaded && (addListenerOnly || api.flushConnections())
+            if (!wantCore || !settings.enabled) return false
+            if (ready && generation == gateGeneration) {
+                configApplyPending = false
                 log(EventLevel.INFO, "代理配置已更新（$reason）")
             } else {
-                log(EventLevel.WARNING, "配置热更新失败，改为重启内核（$reason）${api.lastReloadError?.let { "：$it" } ?: ""}")
+                log(EventLevel.WARNING, "配置更新或旧连接清理未确认，改为重启内核（$reason）")
+                configApplyPending = true
+                engine.coreRestarted(mono())
+                applyProtection()
                 core.stop()
+                apiUp = false
                 startCore()
             }
             appliedGates.clear()
-            api.flushConnections()
+            refreshLanListener()
             transitionEnded = true
             coreTransitions--
+            applyProtection()
             applyGates()
-            return true
+            return !configApplyPending && settings.enabled && wantCore && core.isRunning && apiUp
         } finally {
+            addingLanListener = false
             if (!transitionEnded) coreTransitions--
         }
     }
@@ -346,6 +410,7 @@ class Guardian(private val selfPackage: String, private val version: String) {
 
     private fun desiredPolicy(): FirewallPolicy {
         if (!settings.enabled) return FirewallPolicy.None
+        if (configApplyPending) return FirewallPolicy.Lockdown
         val s = engine.snapshot
         val tun = tunInterface ?: runtime.tunDevice
         if (s.tripped) {
@@ -374,6 +439,9 @@ class Guardian(private val selfPackage: String, private val version: String) {
 
     /** 防火墙同步执行（熔断必须立刻生效），内核闸门异步执行 */
     private fun applyProtection() {
+        val ready = coreTransitions == 0 && !configApplyPending && core.isRunning && !engine.snapshot.tripped
+        val preserveTun = addingLanListener && coreTransitions == 1 && core.isRunning && !engine.snapshot.tripped
+        firewall.context = sharing.context(appUid, settings, ready, preserveTun)
         val ok = firewall.apply(desiredPolicy())
         if (!ok && !firewallFailing) {
             lastError = "防火墙规则加载失败：${firewall.lastError ?: "未知原因"}"
@@ -507,12 +575,26 @@ class Guardian(private val selfPackage: String, private val version: String) {
             appliedGates[GroupName.GATE_AI] == "REJECT" && appliedGates[GroupName.GATE_MAIN] == "REJECT"
     }
 
+    private suspend fun syncOffload() {
+        val result = offload.sync(mono()) ?: return
+        when {
+            result.error != null -> log(EventLevel.CRITICAL, result.error)
+            result.restartRequired -> log(EventLevel.WARNING, offload.issue ?: return)
+            settings.enabled && settings.hotspotGuard -> log(EventLevel.INFO, "已核对热点硬件加速关闭设置")
+            else -> log(EventLevel.INFO, "热点硬件加速由系统原设置控制")
+        }
+    }
+
     /** 守护开启时关闭网卡 IPv6、关闭私人 DNS；关闭时恢复（settings 命令较慢，放到 IO 线程） */
     private suspend fun syncSystemNetwork() {
+        syncOffload()
         val enabled = settings.enabled
         val dns = settings.lockPrivateDns
-        if (enabled && settings.disableSystemIPv6) enforceIpv6(NetInspector.interfaces()) else {
+        if (enabled && (settings.disableSystemIPv6 || settings.hotspotGuard)) {
+            enforceIpv6(withContext(Dispatchers.IO) { NetInspector.interfaces() })
+        } else {
             withContext(Dispatchers.IO) { ipv6Switch.restoreAll() }
+            hotspotIpv6Issue = null
             ipv6IssueKey = null
             ipv6UnknownTicks = emptyMap()
         }
@@ -530,14 +612,23 @@ class Guardian(private val selfPackage: String, private val version: String) {
      * 系统重连网络会把 IPv6 重新打开，蜂窝网卡还会在双栈、纯 IPv6、IMS 网络之间复用，由健康检查每秒核对
      */
     private suspend fun enforceIpv6(ifaces: List<NetInspector.Iface>) {
+        val requested = settings
         val result = withContext(Dispatchers.IO) {
-            ipv6Switch.enforce(ifaces.map { Ipv6Targets.Iface(it.name, it.ipv4.isNotEmpty()) }, NetInspector.networkRestrictions(ifaces))
+            ipv6Switch.enforce(
+                ifaces.map { Ipv6Targets.Iface(it.name, it.ipv4.isNotEmpty(), it.isDownstream, it.tetherUplink) },
+                NetInspector.networkRestrictions(ifaces),
+                protectHotspot = requested.hotspotGuard,
+                disableUpstream = requested.disableSystemIPv6,
+            )
         }
         // 挂起期间用户可能关掉了守护或这个开关，那次恢复可能排在本次关闭之前，要再恢复一次
-        if (!settings.enabled || !settings.disableSystemIPv6) {
+        if (!settings.enabled || (!settings.disableSystemIPv6 && !settings.hotspotGuard)) {
             withContext(Dispatchers.IO) { ipv6Switch.restoreAll() }
             return
         }
+        hotspotIpv6Issue = if (settings.hotspotGuard && result.failed.isNotEmpty()) {
+            "热点保护期间 IPv6 设置失败（${result.failed.joinToString("、")}）"
+        } else null
         val ipv6Only = result.skipped.filterValues { it == Ipv6Targets.Decision.SKIP_IPV6_ONLY }.keys
         // 刚接入的蜂窝网卡还没登记网络，查不到属于正常；持续 10 秒还查不到就是识别失败，要提示出来
         val unknownNow = result.skipped.filterValues { it == Ipv6Targets.Decision.SKIP_UNKNOWN }.keys
@@ -547,7 +638,7 @@ class Guardian(private val selfPackage: String, private val version: String) {
         val key = "${result.failed}|$ipv6Only|$unknown"
         if (key == ipv6IssueKey) return
         ipv6IssueKey = key
-        if (result.failed.isNotEmpty()) log(EventLevel.WARNING, "以下网卡的 IPv6 无法关闭，仅靠防火墙封锁：${result.failed.joinToString("、")}")
+        if (result.failed.isNotEmpty()) log(EventLevel.WARNING, "以下网卡的 IPv6 设置未能应用或恢复，请检查转发保护：${result.failed.joinToString("、")}")
         if (unknown.isNotEmpty()) {
             log(
                 EventLevel.WARNING,
@@ -568,18 +659,21 @@ class Guardian(private val selfPackage: String, private val version: String) {
 
     // region 健康检查（每秒）
 
+    private suspend fun reloadLogin(active: Boolean): Boolean {
+        // 结束登录时先拦住旧的临时直连规则，再等待内核切回普通配置
+        if (!active && settings.enabled && wantCore) configApplyPending = true
+        engine.update(fuseConfig(), mono())
+        applyProtection()
+        val applied = reloadCore(if (active) "Wi-Fi 登录" else "Wi-Fi 登录结束")
+        if (!active && applied && captiveUntil == null) log(EventLevel.INFO, "Wi-Fi 登录模式结束，恢复正常出站")
+        return applied
+    }
+
     private suspend fun tick() {
         val now = mono()
-        captiveUntil?.let { until ->
-            if (now >= until) {
-                captiveUntil = null
-                log(EventLevel.INFO, "Wi-Fi 登录模式结束，恢复正常出站")
-                engine.update(fuseConfig(), now)
-                applyProtection()
-                reloadCore("Wi-Fi 登录结束")
-            }
-        }
+        if (captiveUntil?.let { now >= it } == true) login.end()
         detectSuspend(now)
+        syncOffload()
         if (!settings.enabled) return
 
         val restartAt = nextRestartAt
@@ -609,7 +703,14 @@ class Guardian(private val selfPackage: String, private val version: String) {
         }
         coreStartedAt?.let { if (now - it > 60_000 && apiUp) restartBackoffMs = 1000 }
 
-        val ifaces = NetInspector.interfaces()
+        val ifaces = withContext(Dispatchers.IO) { NetInspector.interfaces() }
+        sharing.observe(ifaces)
+        // 控制口可能先于共享端口就绪，迟到的监听也应恢复，端口易主时立即撤销入口
+        if (coreTransitions == 0 && settings.shareLanProxy) {
+            val missing = sharing.listenerMissing
+            refreshLanListener()
+            if (missing != sharing.listenerMissing) applyProtection()
+        }
         tunInterface = NetInspector.tunInterface(ifaces)
         val routeIface = if (tunInterface != null) NetInspector.routeInterface(appUid ?: 10000) else null
         // 进程死了立刻判定；进程活着时控制接口要连续 2 次失败才算内核故障，避免一次抖动就熔断
@@ -617,7 +718,7 @@ class Guardian(private val selfPackage: String, private val version: String) {
         tunUp = coreUp && tunInterface != null && routeIface == tunInterface
         engine.handle(FuseSignal.Health(coreUp, tunUp), mono())
 
-        if (settings.enabled && settings.disableSystemIPv6) enforceIpv6(ifaces)
+        if (settings.enabled && (settings.disableSystemIPv6 || settings.hotspotGuard)) enforceIpv6(ifaces)
 
         val fp = NetInspector.fingerprint(ifaces)
         if (lastFingerprint != null && fp != lastFingerprint) {
@@ -951,7 +1052,7 @@ class Guardian(private val selfPackage: String, private val version: String) {
             runtime = runtime.copy(hasSubscription = true)
             engine.update(fuseConfig(), mono())
             applyProtection()
-            reloadCore("导入订阅")
+            if (!reloadCore("导入订阅")) throw IOException("订阅已保存，但新配置尚未生效，正在等待重新应用")
         } else if (apiUp) {
             api.reloadProvider(GroupName.PROVIDER)
         }
@@ -1018,6 +1119,7 @@ class Guardian(private val selfPackage: String, private val version: String) {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (settings.subscription != sub) return IpcResponse.failure(e.message ?: "订阅已变更")
             settings = settings.copy(subscription = sub.copy(lastError = e.message))
             saveSettings()
             log(if (manual) EventLevel.WARNING else EventLevel.INFO, "订阅更新失败（继续使用旧节点）：${e.message}")
@@ -1037,10 +1139,13 @@ class Guardian(private val selfPackage: String, private val version: String) {
     suspend fun handle(req: IpcRequest): IpcResponse = withContext(ctx) {
         when (req) {
             IpcRequest.Status -> IpcResponse(status = snapshotStatus())
-            IpcRequest.GetSettings -> IpcResponse(settings = settings)
+            IpcRequest.GetSettings -> IpcResponse(
+                settings = settings,
+                status = if (updates.isLocked || coreTransitions != 0) null else snapshotStatus(),
+            )
             is IpcRequest.UpdateSettings -> {
                 // 设置已落盘但规则没能生效时必须告诉界面，否则用户以为新名单已经在保护
-                val error = updateSettings(req.settings)
+                val error = updates.withLock { updateSettings(req.settings) }
                 IpcResponse(ok = error == null, error = error, status = snapshotStatus(), settings = settings)
             }
             is IpcRequest.ImportSubscription -> importSubscription(req.url)
@@ -1053,9 +1158,9 @@ class Guardian(private val selfPackage: String, private val version: String) {
                 saveSettings()
                 engine.update(fuseConfig(), mono())
                 applyProtection()
-                reloadCore("移除订阅")
-                log(EventLevel.INFO, "订阅已移除，进入直连阻断模式")
-                IpcResponse(status = snapshotStatus())
+                val applied = reloadCore("移除订阅")
+                log(EventLevel.INFO, "订阅已移除")
+                snapshotStatus().afterReload(applied, "订阅已移除，但新配置")
             }
             IpcRequest.TripFuse -> {
                 engine.handle(FuseSignal.ManualTrip, mono())
@@ -1069,21 +1174,13 @@ class Guardian(private val selfPackage: String, private val version: String) {
                 IpcResponse(status = snapshotStatus())
             }
             is IpcRequest.CaptiveLogin -> {
+                if (!settings.enabled || !wantCore) return@withContext IpcResponse.failure("守护未运行")
                 val minutes = req.minutes.coerceIn(1, 10)
-                captiveUntil = mono() + minutes * 60_000L
-                log(EventLevel.INFO, "Wi-Fi 登录模式：$minutes 分钟内直连，AI 仍被阻断")
-                engine.update(fuseConfig(), mono())
-                applyProtection()
-                reloadCore("Wi-Fi 登录")
-                IpcResponse(status = snapshotStatus())
+                val result = login.start(minutes)
+                if (result.ok) log(EventLevel.INFO, "Wi-Fi 登录模式：$minutes 分钟内直连，AI 仍被阻断")
+                result
             }
-            IpcRequest.EndCaptiveLogin -> {
-                if (captiveUntil != null) {
-                    captiveUntil = mono()
-                    tick()
-                }
-                IpcResponse(status = snapshotStatus())
-            }
+            IpcRequest.EndCaptiveLogin -> login.end()
             IpcRequest.ControllerInfoRequest -> IpcResponse(controller = ControllerInfo(api.baseUrl, runtime.secret))
             is IpcRequest.Events -> {
                 // 游标比现有最大编号还大，说明界面拿的是旧编号，返回全部让界面重建
@@ -1118,14 +1215,23 @@ class Guardian(private val selfPackage: String, private val version: String) {
 
     /** 返回 null 表示已生效；否则是给用户看的失败原因（设置本身已保存） */
     private suspend fun updateSettings(incoming: GuardSettings): String? {
-        val new = incoming.sanitized().copy(subscription = settings.subscription)
         val old = settings
+        val new = NetworkSharing.withPassword(incoming.sanitized().copy(subscription = old.subscription), old)
+        val sharingChanged = NetworkSharing.changed(old, new)
+        val addListenerOnly = !configApplyPending && coreTransitions == 0 && NetworkSharing.onlyAddingListener(old, new)
         settings = new
-        saveSettings()
-        engine.update(fuseConfig(), mono())
-        if (old.enabled != new.enabled || old.disableSystemIPv6 != new.disableSystemIPv6 || old.lockPrivateDns != new.lockPrivateDns) {
-            syncSystemNetwork()
+        if (!saveSettings()) {
+            settings = old
+            return "无法保存设置，仍使用原配置"
         }
+        engine.update(fuseConfig(), mono())
+        if (new.enabled && !addListenerOnly && (sharingChanged || !old.enabled)) {
+            configApplyPending = true
+            applyProtection()
+        }
+        if (old.enabled != new.enabled || old.disableSystemIPv6 != new.disableSystemIPv6 ||
+            old.lockPrivateDns != new.lockPrivateDns || old.hotspotGuard != new.hotspotGuard
+        ) syncSystemNetwork()
         if (old.enabled != new.enabled) {
             if (new.enabled) {
                 log(EventLevel.INFO, "守护已开启")
@@ -1135,26 +1241,39 @@ class Guardian(private val selfPackage: String, private val version: String) {
             } else {
                 log(EventLevel.WARNING, "守护已关闭：防火墙、TUN、私人 DNS 锁定全部撤销，AI 不再受保护")
                 wantCore = false
+                login.cancel()
+                configApplyPending = false
                 core.stop()
                 apiUp = false
                 engine.handle(FuseSignal.Reset, mono())
                 applyProtection()
             }
-            return null
+            return protectionFailure()
         }
-        applyProtection()
+        if (!new.enabled) return null
+        if (!addListenerOnly) applyProtection()
         if (old.routing != new.routing) log(EventLevel.INFO, if (new.routing == RoutingMode.SMART) "已切换到智能分流" else "已切换到全局代理")
         // 分流方式只影响大陆闸门，不需要重载配置
-        val configChanged = old.mode != new.mode || old.directOnlyMainland != new.directOnlyMainland ||
+        val configChanged = sharingChanged || old.mode != new.mode || old.directOnlyMainland != new.directOnlyMainland ||
             old.disabledAICategories != new.disabledAICategories || old.customAIDomains != new.customAIDomains ||
             old.customDirectDomains != new.customDirectDomains || old.customProxyDomains != new.customProxyDomains ||
             old.forbiddenRegions != new.forbiddenRegions
         var failure: String? = null
-        if ((configChanged || configApplyPending) && !reloadCore("设置变更")) {
-            failure = "设置已保存，但新规则没能生效（${lastError ?: "配置写入失败"}），内核仍按旧规则运行"
+        if ((configChanged || configApplyPending) && !reloadCore("设置变更", addListenerOnly)) {
+            failure = "设置已保存，但新规则没能生效（${lastError ?: "配置写入失败"}），正在等待重新应用"
         }
         applyGates()
-        return failure
+        return failure ?: protectionFailure()
+    }
+
+    private fun protectionFailure(): String? = when {
+        offload.issue != null -> offload.issue
+        !settings.enabled -> null
+        hotspotIpv6Issue != null -> hotspotIpv6Issue
+        firewallFailing -> "防火墙规则未能生效，请检查事件记录"
+        configApplyPending -> "代理配置尚未生效，请检查事件记录"
+        settings.shareLanProxy && sharing.listenerMissing -> LAN_PORT_ERROR
+        else -> null
     }
 
     // endregion
@@ -1169,10 +1288,10 @@ class Guardian(private val selfPackage: String, private val version: String) {
         val wallNow = wall()
         val phase = when {
             !settings.enabled -> GuardPhase.DISABLED
+            offload.issue != null || hotspotIpv6Issue != null -> GuardPhase.ERROR
+            firewallFailing || hookWarningShown || configApplyPending || sharing.listenerMissing -> GuardPhase.ERROR
             snap.tripped -> GuardPhase.TRIPPED
             !apiUp -> if (wantCore) GuardPhase.STARTING else GuardPhase.ERROR
-            // 防火墙加载失败或挂载点被移除时只剩内核闸门一层，不能显示「已受保护」
-            firewallFailing || hookWarningShown -> GuardPhase.ERROR
             else -> GuardPhase.PROTECTED
         }
         return GuardStatus(
@@ -1203,13 +1322,16 @@ class Guardian(private val selfPackage: String, private val version: String) {
             lastError = lastError,
             nodeCount = nodeCount,
             updatedAt = wallNow,
+            tetherIssue = offload.issue ?: hotspotIpv6Issue,
+            lanAddresses = if (settings.enabled && settings.shareLanProxy && apiUp && coreTransitions == 0 && !firewallFailing) {
+                sharing.verifiedAddresses
+            } else emptyList(),
         )
     }
 
-    private fun saveSettings() {
+    private fun saveSettings(): Boolean =
         runCatching { writeAtomic(Paths.settings, AIGuardJson.encodeToString(GuardSettings.serializer(), settings)) }
-            .onFailure { Log.write("[error] 设置保存失败：${it.message}") }
-    }
+            .onFailure { Log.write("[error] 设置保存失败：${it.message}") }.isSuccess
 
     private fun log(level: EventLevel, message: String) {
         Log.write("[${level.name.lowercase()}] $message")
@@ -1232,6 +1354,7 @@ class Guardian(private val selfPackage: String, private val version: String) {
     // endregion
 
     companion object {
+        private const val LAN_PORT_ERROR = "无法确认当前内核监听 7890 端口，将自动重试。请检查端口是否被占用"
         const val PROBE_URL = "http://cp.cloudflare.com/generate_204"
         /**
          * 机场面板按 UA 选订阅模板：带 clash.meta 的 UA 会被一些机场当成旧客户端，下发已下线的旧线路（域名 NXDOMAIN，

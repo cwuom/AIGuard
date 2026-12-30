@@ -11,7 +11,7 @@ public enum AIGuardPaths {
     public static let launchDaemonPlist = "/Library/LaunchDaemons/com.aiguard.daemon.plist"
 }
 
-public let AIGuardVersion = "1.2.6"
+public let AIGuardVersion = "1.2.9"
 
 /// 按数字逐段比较版本号（"1.10.0" > "1.9.2"），非数字段按 0 处理
 public func compareVersions(_ a: String, _ b: String) -> ComparisonResult {
@@ -69,7 +69,7 @@ public struct GuardStatus: Codable, Sendable, Equatable {
     public var pfPolicy = "none"
     /// nil 表示还没检测过
     public var ipv6Blocked: Bool?
-    /// 系统层面已关闭 IPv6 的网络服务数
+    /// 仅限链路本地或已关闭 IPv6 的服务数，保留旧字段兼容已有客户端
     public var ipv6DisabledServices = 0
     /// 系统 DNS 已锁定到 TUN 的网络服务数
     public var dnsLockedServices = 0

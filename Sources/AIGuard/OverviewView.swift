@@ -350,9 +350,9 @@ private struct HealthCard: View {
                 StatusDot(ok: status.coreRunning, label: "代理内核", detail: status.coreRestarts > 0 ? "重启 \(status.coreRestarts) 次" : nil)
                 StatusDot(ok: status.tunUp, label: "TUN 全局接管", detail: status.tunInterface)
                 StatusDot(ok: status.pfPolicy != "none", label: "防火墙", detail: pfLabel)
-                StatusDot(ok: status.ipv6Blocked != false, label: "IPv6 已封锁",
+                StatusDot(ok: status.ipv6Blocked != false, label: "公网 IPv6 防护",
                           detail: status.ipv6Blocked == false ? "泄漏"
-                            : (status.ipv6DisabledServices > 0 ? "系统已关 \(status.ipv6DisabledServices) 个" : (status.ipv6Blocked == nil ? "检测中" : "防火墙")))
+                            : (status.ipv6DisabledServices > 0 ? "系统已限制 \(status.ipv6DisabledServices) 个" : (status.ipv6Blocked == nil ? "检测中" : "防火墙")))
                 StatusDot(ok: status.conflicts.isEmpty, label: "无冲突软件", detail: status.conflicts.isEmpty ? nil : "\(status.conflicts.count) 个")
                 StatusDot(ok: status.dnsLockedServices > 0 || status.pfPolicy != "none", label: "DNS 防泄漏",
                           detail: status.dnsLockedServices > 0 ? "已锁定 \(status.dnsLockedServices) 个" : "防火墙")

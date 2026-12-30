@@ -97,6 +97,7 @@ fun SettingsScreen(vm: GuardViewModel, contentPadding: PaddingValues, onShowEven
     val cfg by vm.settings.collectAsStateWithLifecycle()
     val st by vm.status.collectAsStateWithLifecycle()
     val busy by vm.busy.collectAsStateWithLifecycle()
+    val unconfirmed by vm.settingsUnconfirmed.collectAsStateWithLifecycle()
     val s = cfg ?: return
     var confirmDisable by remember { mutableStateOf(false) }
     var confirmRemoveSub by remember { mutableStateOf(false) }
@@ -114,6 +115,16 @@ fun SettingsScreen(vm: GuardViewModel, contentPadding: PaddingValues, onShowEven
             }
         }
         item { SubscriptionCard(vm, busy != null, onRemove = { confirmRemoveSub = true }) }
+        item {
+            NetworkSharingCard(
+                settings = s,
+                state = st,
+                outdated = vm.daemonOutdated,
+                busy = busy != null,
+                unconfirmed = unconfirmed,
+                update = vm::updateSettings,
+            )
+        }
         item {
             SectionCard(title = "熔断") {
                 SwitchRow("启用熔断", s.fuseEnabled, { on -> vm.updateSettings { it.copy(fuseEnabled = on) } }, "关闭后线路异常也不拦截，强烈不建议")
@@ -160,9 +171,9 @@ fun SettingsScreen(vm: GuardViewModel, contentPadding: PaddingValues, onShowEven
         }
         item {
             SectionCard(title = "防泄漏") {
-                SwitchRow("禁止绕过 TUN", s.leakGuard, { on -> vm.updateSettings { it.copy(leakGuard = on) } }, "普通 App 只能经 TUN 出站；IPv6 与明文 DNS 封锁始终生效")
+                SwitchRow("禁止绕过 TUN", s.leakGuard, { on -> vm.updateSettings { it.copy(leakGuard = on) } }, "限制本机普通 App 的直连。热点设备由「热点掉线保护」单独控制")
                 SwitchRow("直连模式只放行大陆", s.directOnlyMainland, { on -> vm.updateSettings { it.copy(directOnlyMainland = on) } }, "名单之外的 AI 服务也无法直连")
-                SwitchRow("关闭网卡的 IPv6", s.disableSystemIPv6, { on -> vm.updateSettings { it.copy(disableSystemIPv6 = on) } }, "Wi-Fi 与蜂窝都关，网页无法经 WebRTC 读到公网 IPv6；纯 IPv6 蜂窝网络和 VoLTE 网卡保留，只靠防火墙封锁")
+                SwitchRow("关闭网卡的 IPv6", s.disableSystemIPv6, { on -> vm.updateSettings { it.copy(disableSystemIPv6 = on) } }, "减少本机公网 IPv6 地址暴露。纯 IPv6 蜂窝网络和 VoLTE 网卡保留，由防火墙限制公网访问")
                 SwitchRow("关闭系统「私人 DNS」", s.lockPrivateDns, { on -> vm.updateSettings { it.copy(lockPrivateDns = on) } }, "DoT 会绕过内核的 DNS 劫持；关闭守护时恢复原设置")
             }
         }

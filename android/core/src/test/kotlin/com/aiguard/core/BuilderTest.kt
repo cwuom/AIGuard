@@ -14,6 +14,17 @@ private val runtime = CoreRuntime(secret = "s3cret", listenerPassword = "pw\"x",
 
 class ConfigBuilderTest {
     @Test
+    fun subscriptionGroupsExcludeDirectAndRejectEmptyResults() {
+        val yaml = MihomoConfigBuilder.build(GuardSettings(), runtime)
+        for (name in listOf(GroupName.PROXY, GroupName.AUTO)) {
+            val group = yaml.substringAfter("  - name: \"$name\"", "").substringBefore("  - name:")
+            assertTrue(group.contains("    use: [\"sub\"]\n"))
+            assertTrue(group.contains("    exclude-type: direct\n"))
+            assertTrue(group.contains("    empty-fallback: REJECT\n"))
+        }
+    }
+
+    @Test
     fun aiRulesComeBeforeMainlandDirectRules() {
         val rules = MihomoConfigBuilder.rules(GuardSettings(), ProxyMode.PROXY)
         val ai = rules.indexOf("DOMAIN-SUFFIX,claude.ai,${GroupName.GATE_AI}")
@@ -207,7 +218,8 @@ class ConfigBuilderTest {
             File(dir, "rules").mkdirs()
             for (f in BundledRuleSets.files) File(vendor, "rules/$f").copyTo(File(dir, "rules/$f"))
             File(dir, "providers/sub.yaml").writeText(
-                "proxies:\n  - {name: \"US 01\", type: ss, server: 127.0.0.1, port: 1, cipher: aes-128-gcm, password: x}\n",
+                "proxies:\n  - {name: \"US 00\", type: direct}\n" +
+                    "  - {name: \"US 01\", type: ss, server: 127.0.0.1, port: 1, cipher: aes-128-gcm, password: x}\n",
             )
             val cases = listOf(
                 Triple(ProxyMode.PROXY, RoutingMode.SMART, true),
@@ -215,8 +227,11 @@ class ConfigBuilderTest {
                 Triple(ProxyMode.DIRECT, RoutingMode.SMART, true),
                 Triple(ProxyMode.DIRECT, RoutingMode.SMART, false),
             )
-            for ((mode, routing, sub) in cases) {
-                val s = GuardSettings(mode = mode, routing = routing, customProxyDomains = listOf("leak.example.org"))
+            for ((mode, routing, sub) in cases) for (sharing in listOf(false, true)) {
+                val s = GuardSettings(
+                    mode = mode, routing = routing, customProxyDomains = listOf("leak.example.org"),
+                    shareLanProxy = sharing, hotspotProxy = sharing, hotspotGuard = sharing, lanProxyPassword = "0123456789abcdef01234567",
+                )
                 val file = File(dir, "config-$mode-$routing-$sub.yaml")
                 file.writeText(MihomoConfigBuilder.build(s, runtime.copy(hasSubscription = sub)))
                 val p = ProcessBuilder(mihomo.path, "-t", "-d", dir.path, "-f", file.path).redirectErrorStream(true).start()
@@ -234,6 +249,7 @@ class ConfigBuilderTest {
 class FirewallBuilderTest {
     private val ctx = FirewallContext(appUid = 10234)
     private val tun = CoreRuntime.TUN_DEVICE
+    private val guarded = HotspotPolicy(proxy = true, guard = true)
 
     private fun rules(text: String?): List<String> = text.orEmpty().lines().filter { it.startsWith("-A ") }
 
@@ -347,7 +363,7 @@ class FirewallBuilderTest {
         // fake-ip 网段在 172.16/12 里：熔断且不放行 TUN 时，进 TUN 的 fake-ip 连接不能被局域网放行规则带出去
         val policies = listOf(FirewallPolicy.LeakGuard(tun), FirewallPolicy.Lockdown, FirewallPolicy.Whitelist(tun, false, emptyList()))
         for (p in policies) {
-            for ((chain, r) in listOf("AIGUARD_OUT" to rules(FirewallBuilder.filter4(p, ctx)), "AIGUARD_FWD" to rules(FirewallBuilder.forward4(p)))) {
+            for ((chain, r) in listOf("AIGUARD_OUT" to rules(FirewallBuilder.filter4(p, ctx)), "AIGUARD_FWD" to rules(FirewallBuilder.forward4(p, guarded)))) {
                 val block = r.indexOf("-A $chain -d 172.19.0.0/16 -j REJECT")
                 val lan = r.indexOf("-A $chain -d 172.16.0.0/12 -j RETURN")
                 assertTrue("${p.name}/$chain", block in 0 until lan)
@@ -362,7 +378,7 @@ class FirewallBuilderTest {
     fun hotspotForwardIntoTunIsAccepted() {
         // 回归：Android 的 tetherctrl_FORWARD 末尾 DROP，不放行进出 TUN 的转发，热点设备就完全断网
         for (p in listOf(FirewallPolicy.LeakGuard(tun), FirewallPolicy.Basic(tun), FirewallPolicy.Whitelist(tun, true, emptyList()))) {
-            val r = rules(FirewallBuilder.forward4(p))
+            val r = rules(FirewallBuilder.forward4(p, guarded))
             assertEquals(listOf("-A AIGUARD_FWD -o aiguard -j ACCEPT", "-A AIGUARD_FWD -i aiguard -j ACCEPT"), r.take(2))
         }
         assertFalse("关闭防泄漏层时不额外拦截转发", rules(FirewallBuilder.forward4(FirewallPolicy.Basic(tun))).any { "REJECT" in it })
@@ -371,21 +387,21 @@ class FirewallBuilderTest {
 
     @Test
     fun forwardBypassingTunIsRejected() {
-        val leak = rules(FirewallBuilder.forward4(FirewallPolicy.LeakGuard(tun)))
+        val leak = rules(FirewallBuilder.forward4(FirewallPolicy.LeakGuard(tun), guarded))
         assertEquals("-A AIGUARD_FWD -j REJECT", leak.last())
         assertTrue(leak.contains("-A AIGUARD_FWD -d 192.168.0.0/16 -j RETURN"))
         for (p in listOf(FirewallPolicy.Lockdown, FirewallPolicy.Whitelist(tun, allowTun = false, allow = listOf("203.0.113.7")))) {
-            val r = rules(FirewallBuilder.forward4(p))
+            val r = rules(FirewallBuilder.forward4(p, guarded))
             assertFalse("熔断且闸门未确认时热点也不能进 TUN", r.any { "aiguard" in it })
             assertEquals("-A AIGUARD_FWD -j REJECT", r.last())
         }
-        assertEquals(FirewallBuilder.forward4(FirewallPolicy.Lockdown), FirewallBuilder.forward4(FirewallPolicy.LeakGuard("x -j ACCEPT")))
+        assertEquals(FirewallBuilder.forward4(FirewallPolicy.Lockdown, guarded), FirewallBuilder.forward4(FirewallPolicy.LeakGuard("x -j ACCEPT"), guarded))
     }
 
     @Test
     fun hotspotIPv6ForwardIsRejected() {
         for (p in listOf(FirewallPolicy.LeakGuard(tun), FirewallPolicy.Basic(tun), FirewallPolicy.Lockdown, FirewallPolicy.Whitelist(tun, true, emptyList()))) {
-            val text = FirewallBuilder.forward6(p)!!
+            val text = FirewallBuilder.forward6(p, guarded)!!
             assertTrue(text.contains(":AIGUARD_FWD6 - [0:0]"))
             assertEquals("-A AIGUARD_FWD6 -j REJECT", rules(text).last())
         }

@@ -7,7 +7,7 @@ public enum PFPolicy: Equatable, Sendable {
     case leakGuard(tun: String)
     /// 熔断：切断全部外网，只留回环、局域网、DHCP，以及 root 进程（内核需要连节点做探测）
     case lockdown
-    /// 关闭防泄漏层时仍然保留：IPv6 封锁 + DNS 防泄漏
+    /// 关闭防泄漏层时仍然保留：公网 IPv6 封锁 + DNS 防泄漏
     case basic(tun: String)
     /// 熔断（大陆白名单）：任何进程只能连大陆 IP；内核（root）额外可连节点/订阅服务器用于恢复；
     /// allowTUN 为 true 时放行进入 TUN 的流量，由内核按域名只放大陆直连（闸门确认后才放）
@@ -42,8 +42,10 @@ public enum PFRulesBuilder {
     ]
     /// fake-ip 网段在局域网段里，熔断且不放行 TUN 时，不能被下面的局域网放行规则带进 TUN
     static let fakeIPBlock = "block return out quick inet from any to \(TunNetwork.cidr)"
+    // Xcode 通过 USB 也需要链路本地 IPv6，设备隧道只允许两端都是 ULA 的流量
     static let ipv6Guard = [
-        "pass out quick inet6 from any to { fe80::/10 ff00::/8 } no state",
+        "pass out quick inet6 from any to { fe80::/10 ff01::/16 ff02::/16 } no state",
+        "pass out quick inet6 from fc00::/7 to fc00::/7 no state",
         "block return out quick inet6 all",
     ]
 
@@ -55,7 +57,7 @@ public enum PFRulesBuilder {
             return ""
         case .leakGuard(let tun), .basic(let tun):
             guard isValidInterface(tun) else { return rules(for: .lockdown) }
-            r += ["pass quick on lo0 all no state", "pass out quick on \(tun) all no state"]
+            r += ["pass quick on lo0 all no state", "pass out quick on \(tun) inet all no state"]
             r += dnsGuard
             r += ipv6Guard
             if case .leakGuard = policy {

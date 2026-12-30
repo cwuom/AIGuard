@@ -30,6 +30,11 @@ sealed interface FirewallPolicy {
         }
 }
 
+/** 热点保护和本机熔断相互独立，关闭自动代理也能保留转发保护 */
+data class HotspotPolicy(val proxy: Boolean = false, val guard: Boolean = false) {
+    val systemDns: Boolean get() = !proxy && !guard
+}
+
 /** 规则里用到的本机参数；appUid 是界面 App 的 uid，只有它和 root 能连控制端口 */
 data class FirewallContext(
     val appUid: Int?,
@@ -38,6 +43,9 @@ data class FirewallContext(
     val probePorts: List<Int> = listOf(Ports.PROBE, Ports.DIRECT_PROBE),
     val dnsPort: Int = Ports.DNS,
     val bootstrapDNS: List<String> = MihomoConfigBuilder.bootstrapDNS,
+    val hotspot: HotspotPolicy = HotspotPolicy(),
+    val shareLanProxy: Boolean = false,
+    val lanInterfaces: List<String> = emptyList(),
 )
 
 object FirewallBuilder {
@@ -47,6 +55,9 @@ object FirewallBuilder {
     const val DNS_CHAIN = "AIGUARD_DNS"
     const val FWD_CHAIN = "AIGUARD_FWD"
     const val FWD_CHAIN6 = "AIGUARD_FWD6"
+    const val LAN_CHAIN = "AIGUARD_LAN"
+    const val LAN_CHAIN6 = "AIGUARD_LAN6"
+    const val AID_DNS_TETHER = 1052
 
     /** 基带（VoLTE/IMS、短信）与 464XLAT 的 uid：运营商流量不是 AI 服务，拦了会打不了电话或断网 */
     const val AID_RADIO = 1001
@@ -76,6 +87,9 @@ object FirewallBuilder {
         if (passesTun(policy)) add("-o $tun -j RETURN")
 
         // DNS 防泄漏：普通进程的 53 端口已在 nat 表重定向到内核；root 只能发往内核的引导 DNS 与局域网（酒店 DHCP DNS）
+        if (ctx.hotspot.systemDns) {
+            for (proto in listOf("udp", "tcp")) add("-p $proto --dport 53 -m owner --uid-owner $AID_DNS_TETHER -j RETURN")
+        }
         val rootDnsTargets = ctx.bootstrapDNS.filter(::isIPv4).map { "$it/32" } + lan
         for (dst in rootDnsTargets) {
             add("-d $dst -p udp --dport 53 -m owner --uid-owner 0 -j RETURN")
@@ -122,37 +136,70 @@ object FirewallBuilder {
         else -> false
     }
 
-    /**
-     * FORWARD：热点/USB 共享客户端的流量。内核 auto-route 把非本机发出的流量也路由进 TUN，
-     * 但 Android 的 tetherctrl_FORWARD 只放行「共享网卡 → 上游网卡」、末尾 DROP，不在这里放行 TUN 热点设备就完全断网。
-     * 防泄漏开启时，没进 TUN 直接转发到上游的流量（会带着本机大陆 IP 出去）一律拒绝
-     */
-    fun forward4(policy: FirewallPolicy): String? {
+    /** 即使关闭共享也提交 RETURN，清掉旧守护进程留在内核中的转发限制 */
+    fun forward4(policy: FirewallPolicy): String? = forward4(policy, HotspotPolicy())
+
+    fun forward4(policy: FirewallPolicy, hotspot: HotspotPolicy): String? {
         if (policy == FirewallPolicy.None) return null
         val tun = tunOf(policy)
-        if (tun != null && !isValidInterface(tun)) return forward4(FirewallPolicy.Lockdown)
         val r = mutableListOf<String>()
         fun add(rule: String) = r.add("-A $FWD_CHAIN $rule")
-        if (passesTun(policy)) {
+        // Android 的 tetherctrl_FORWARD 末尾会 DROP，只有显式开启才允许穿过 TUN
+        if (hotspot.proxy && passesTun(policy) && tun != null && isValidInterface(tun)) {
             add("-o $tun -j ACCEPT")
             add("-i $tun -j ACCEPT")
         }
-        if (policy !is FirewallPolicy.Basic) {
+        if (hotspot.guard) {
             add("-d ${CoreRuntime.FAKE_IP_CIDR} -j REJECT")
             for (dst in lan) add("-d $dst -j RETURN")
             add("-p tcp -j REJECT --reject-with tcp-reset")
             add("-j REJECT")
+        } else {
+            add("-j RETURN")
         }
         return restore("filter", listOf(FWD_CHAIN), r)
     }
 
-    /** IPv6 转发：TUN 不接 IPv6，热点设备的 IPv6 只会直连上游，全部拒绝让它回落 IPv4 */
-    fun forward6(policy: FirewallPolicy): String? {
+    fun forward6(policy: FirewallPolicy): String? = forward6(policy, HotspotPolicy())
+
+    fun forward6(policy: FirewallPolicy, hotspot: HotspotPolicy): String? {
         if (policy == FirewallPolicy.None) return null
-        return restore(
-            "filter", listOf(FWD_CHAIN6),
-            listOf("-A $FWD_CHAIN6 -p tcp -j REJECT --reject-with tcp-reset", "-A $FWD_CHAIN6 -j REJECT"),
-        )
+        val rules = if (hotspot.guard) listOf(
+            "-A $FWD_CHAIN6 -d fe80::/10 -j RETURN",
+            "-A $FWD_CHAIN6 -d ff02::/16 -j RETURN",
+            "-A $FWD_CHAIN6 -d fc00::/7 -j RETURN",
+            "-A $FWD_CHAIN6 -p tcp -j REJECT --reject-with tcp-reset",
+            "-A $FWD_CHAIN6 -j REJECT",
+        ) else listOf("-A $FWD_CHAIN6 -j RETURN")
+        return restore("filter", listOf(FWD_CHAIN6), rules)
+    }
+
+    private val lanName = Regex("""(?:wlan|swlan|ap|softap|br_softap|wlan_ap|eth|usb|rndis|ncm|bnep|bt-pan)\d*""")
+    private val privateSources = listOf("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+
+    fun isLanInterface(name: String) = isValidInterface(name) && lanName.matches(name)
+
+    fun isPrivateAddress(ip: String): Boolean {
+        if (!isIPv4(ip) || CoreRuntime.isFakeIP(ip)) return false
+        return ip.startsWith("10.") || ip.startsWith("192.168.") ||
+            (ip.startsWith("172.") && ip.split('.')[1].toInt() in 16..31)
+    }
+
+    /** 蜂窝接口也可能有私网地址，必须同时核对入口网卡和客户端地址 */
+    fun lanInput(enabled: Boolean, interfaces: List<String>, ipv6: Boolean = false): String {
+        val chain = if (ipv6) LAN_CHAIN6 else LAN_CHAIN
+        val rules = buildList {
+            if (enabled) {
+                val match = "-A $chain -p tcp --dport ${Ports.LAN_PROXY}"
+                // 双栈监听在不同 ROM 上表现不一，显式拒绝 IPv6 入口
+                if (!ipv6) for (name in interfaces.filter(::isLanInterface).distinct()) {
+                    for (src in privateSources) add("$match -i $name -s $src -j RETURN")
+                }
+                add("$match -j REJECT")
+            }
+            add("-A $chain -j RETURN")
+        }
+        return restore("filter", listOf(chain), rules)
     }
 
     /** 大陆 IPv4 段链只在规则库变化时重建，避免每次切换策略都重写几千条规则 */
@@ -164,7 +211,9 @@ object FirewallBuilder {
     }
 
     /** IPv6：内核不用 IPv6，除回环、链路本地、组播和运营商流量外全部拒绝 */
-    fun filter6(policy: FirewallPolicy): String? {
+    fun filter6(policy: FirewallPolicy): String? = filter6(policy, HotspotPolicy())
+
+    fun filter6(policy: FirewallPolicy, hotspot: HotspotPolicy): String? {
         if (policy == FirewallPolicy.None) return null
         val r = listOf(
             "-A $CHAIN6 -o lo -j RETURN",
@@ -172,20 +221,23 @@ object FirewallBuilder {
             "-A $CHAIN6 -d ff00::/8 -j RETURN",
             "-A $CHAIN6 -m owner --uid-owner $AID_RADIO -j RETURN",
             "-A $CHAIN6 -m owner --uid-owner $AID_CLAT -j RETURN",
-            "-A $CHAIN6 -p tcp -j REJECT --reject-with tcp-reset",
-            "-A $CHAIN6 -j REJECT",
-        )
+        ).toMutableList()
+        if (hotspot.systemDns) {
+            for (proto in listOf("udp", "tcp")) r.add("-A $CHAIN6 -p $proto --dport 53 -m owner --uid-owner $AID_DNS_TETHER -j RETURN")
+        }
+        r.add("-A $CHAIN6 -p tcp -j REJECT --reject-with tcp-reset")
+        r.add("-A $CHAIN6 -j REJECT")
         return restore("filter", listOf(CHAIN6), r)
     }
 
     /** nat 表：普通进程发往任何地址的 53 端口查询都重定向到内核 DNS，TUN 劫持失效时 DNS 也不会漏出 */
     fun nat4(policy: FirewallPolicy, ctx: FirewallContext): String? {
         if (policy == FirewallPolicy.None) return null
-        val r = listOf(
-            "-A $DNS_CHAIN -m owner --uid-owner 0 -j RETURN",
-            "-A $DNS_CHAIN -p udp --dport 53 -j REDIRECT --to-ports ${ctx.dnsPort}",
-            "-A $DNS_CHAIN -p tcp --dport 53 -j REDIRECT --to-ports ${ctx.dnsPort}",
-        )
+        val r = buildList {
+            add("-A $DNS_CHAIN -m owner --uid-owner 0 -j RETURN")
+            if (ctx.hotspot.systemDns) add("-A $DNS_CHAIN -m owner --uid-owner $AID_DNS_TETHER -j RETURN")
+            for (proto in listOf("udp", "tcp")) add("-A $DNS_CHAIN -p $proto --dport 53 -j REDIRECT --to-ports ${ctx.dnsPort}")
+        }
         return restore("nat", listOf(DNS_CHAIN), r)
     }
 

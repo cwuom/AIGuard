@@ -85,6 +85,8 @@ data class GuardStatus(
     val lastError: String? = null,
     val nodeCount: Int? = null,
     val updatedAt: Long = 0,
+    val lanAddresses: List<String> = emptyList(),
+    val tetherIssue: String? = null,
 )
 
 @Serializable

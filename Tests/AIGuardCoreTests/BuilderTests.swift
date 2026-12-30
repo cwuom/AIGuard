@@ -22,6 +22,17 @@ private func run(_ path: String, _ args: [String]) throws -> (Int32, String) {
 }
 
 struct ConfigBuilderTests {
+    @Test func subscriptionGroupsExcludeDirectAndRejectEmptyResults() throws {
+        let yaml = MihomoConfigBuilder.build(settings: GuardSettings(), runtime: runtime)
+        for name in [GroupName.proxy, GroupName.auto] {
+            let start = try #require(yaml.range(of: "  - name: \"\(name)\"")?.upperBound)
+            let group = yaml[start...].components(separatedBy: "  - name:")[0]
+            #expect(group.contains("    use: [\"sub\"]\n"))
+            #expect(group.contains("    exclude-type: direct\n"))
+            #expect(group.contains("    empty-fallback: REJECT\n"))
+        }
+    }
+
     /// 省流量：节点体检要经每个节点握手，必须是稀疏的，靠失败次数触发即时体检保证换线速度
     @Test func autoGroupHealthCheckIsSparseButReactive() {
         let yaml = MihomoConfigBuilder.build(settings: GuardSettings(), runtime: runtime)
@@ -38,6 +49,7 @@ struct ConfigBuilderTests {
         let firstAI = rules.firstIndex { $0 == "DOMAIN-SUFFIX,claude.ai,\(GroupName.gateAI)" }
         let cn = rules.firstIndex { $0.hasPrefix("RULE-SET,cn-site") }
         #expect(firstAI != nil && cn != nil && firstAI! < cn!)
+        #expect((firstAI ?? rules.count) < (rules.firstIndex(of: "DOMAIN-SUFFIX,lan,DIRECT") ?? 0))
         #expect(rules.last == "MATCH,\(GroupName.gateMain)")
         #expect(rules.contains("IP-CIDR,160.79.104.0/21,\(GroupName.gateAI),no-resolve"))
         #expect(rules.contains("IP-CIDR6,2607:6bc0::/32,\(GroupName.gateAI),no-resolve"))
@@ -302,8 +314,12 @@ struct ConfigBuilderTests {
             try FileManager.default.copyItem(at: root.appendingPathComponent("Vendor/rules/\(f)"),
                                              to: dir.appendingPathComponent("rules/\(f)"))
         }
-        try "proxies:\n  - {name: \"US 01\", type: ss, server: 127.0.0.1, port: 1, cipher: aes-128-gcm, password: x}\n"
-            .write(to: dir.appendingPathComponent("providers/sub.yaml"), atomically: true, encoding: .utf8)
+        let subscription = """
+        proxies:
+          - {name: "US 00", type: direct}
+          - {name: "US 01", type: ss, server: 127.0.0.1, port: 1, cipher: aes-128-gcm, password: x}
+        """
+        try subscription.write(to: dir.appendingPathComponent("providers/sub.yaml"), atomically: true, encoding: .utf8)
 
         for (mode, routing, sub) in [(ProxyMode.proxy, RoutingMode.smart, true), (.proxy, .global, true),
                                      (.direct, .smart, true), (.direct, .smart, false)] {
@@ -323,6 +339,27 @@ struct ConfigBuilderTests {
 }
 
 struct PFRulesTests {
+    @Test func deviceIPv6StaysLocalAcrossFuses() throws {
+        let policies: [PFPolicy] = [.leakGuard(tun: "utun199"), .basic(tun: "utun199"), .lockdown,
+            .whitelist(tun: "utun199", allowTUN: false, cnTable: "/dev/null", allow: []),
+            .whitelist(tun: "utun199", allowTUN: true, cnTable: "/dev/null", allow: [])]
+        for policy in policies {
+            let rules = PFRulesBuilder.rules(for: policy).split(separator: "\n")
+            let dns = try #require(rules.firstIndex(of: "block return out quick proto { tcp udp } from any to any port { 53 853 }"))
+            let block = try #require(rules.firstIndex(of: "block return out quick inet6 all"))
+            let local = rules.filter { $0.hasPrefix("pass out quick inet6 ") }
+            #expect(local == [
+                "pass out quick inet6 from any to { fe80::/10 ff01::/16 ff02::/16 } no state",
+                "pass out quick inet6 from fc00::/7 to fc00::/7 no state",
+            ], "\(policy.name)")
+            for line in local {
+                let index = try #require(rules.firstIndex(of: line))
+                #expect(dns < index && index < block)
+            }
+            #expect(!rules.contains("pass out quick on utun199 all no state"))
+        }
+    }
+
     @Test func invalidTunNameFallsBackToLockdown() {
         #expect(PFRulesBuilder.rules(for: .leakGuard(tun: "en0; pass all")) == PFRulesBuilder.rules(for: .lockdown))
         #expect(PFRulesBuilder.isValidInterface("utun199"))
@@ -386,7 +423,7 @@ struct PFRulesTests {
     }
 
     /// fake-ip 网段在 172.16/12 里：熔断时进 TUN 的 fake-ip 连接不能被局域网放行规则带出去
-    @Test func fakeIPRangeIsBlockedBeforeLANPass() {
+    @Test func fakeIPRangeIsBlockedBeforeLANPass() throws {
         for policy in [PFPolicy.leakGuard(tun: "utun199"), .lockdown,
                        .whitelist(tun: "utun199", allowTUN: false, cnTable: "/dev/null", allow: [])] {
             let lines = PFRulesBuilder.rules(for: policy).split(separator: "\n").map(String.init)
@@ -396,7 +433,9 @@ struct PFRulesTests {
         }
         // 放行 TUN 时，TUN 规则在最前面，DNS（锁在 TUN 网段里）照常可用
         let leak = PFRulesBuilder.rules(for: .leakGuard(tun: "utun199")).split(separator: "\n").map(String.init)
-        #expect(leak.firstIndex(of: "pass out quick on utun199 all no state")! < leak.firstIndex(of: PFRulesBuilder.fakeIPBlock)!)
+        let tunPass = try #require(leak.firstIndex(of: "pass out quick on utun199 inet all no state"))
+        let fakeBlock = try #require(leak.firstIndex(of: PFRulesBuilder.fakeIPBlock))
+        #expect(tunPass < fakeBlock)
     }
 
     @Test func lockdownEndsWithBlockAll() {

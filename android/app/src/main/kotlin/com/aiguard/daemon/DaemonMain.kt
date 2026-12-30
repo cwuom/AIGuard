@@ -57,6 +57,10 @@ object DaemonMain {
         Firewall(Paths.cnTable).teardown()
         Ipv6Switch(File(Paths.state, "ipv6.json")).restoreAll()
         PrivateDnsLock(File(Paths.state, "private_dns.json")).restore()
+        TetherOffload().sync(protect = false).error?.let {
+            System.err.println(it)
+            exitProcess(1)
+        }
         println("teardown ok")
     }
 }

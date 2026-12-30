@@ -83,10 +83,7 @@ actor Guardian {
     private var softGatesConfirmed = false
     /// 进出熔断、内核重启/重载时加一；跨 await 的闸门确认据此丢弃过期结果
     private var gateGeneration = 0
-    /// 内核启动/重载进行中（可嵌套）：这期间闸门回读不可信，不允许确认放行 TUN
-    private var coreTransitions = 0
-    /// 上次配置没能写出：之后即使设置不变也要重试应用，不能回报「已生效」
-    private var configApplyPending = false
+    private var configState = CoreConfigurationState()
     /// pf 加载失败只在状态变化时记一次，避免每秒刷屏
     private var pfFailing = false
     private var lastAIScan: Date?
@@ -205,6 +202,9 @@ actor Guardian {
     func shutdown(holdNetwork: Bool = false) {
         loopTask?.cancel()
         heartbeatTask?.cancel()
+        wantCore = false
+        configState.cancel()
+        apiUp = false
         core.stop()
         if !holdNetwork { pf.teardown() }
         if !dev {
@@ -236,52 +236,131 @@ actor Guardian {
     }
 
     private func buildYAML() -> String {
-        MihomoConfigBuilder.build(settings: settings, runtime: runtime, captive: captiveUntil != nil,
+        MihomoConfigBuilder.build(settings: settings, runtime: runtime, captive: captiveUntil != nil || configState.pendingLoginUntil != nil,
                                   captiveInterface: primaryInterface)
     }
 
-    private func startCore() async {
-        coreTransitions += 1
-        var transitionEnded = false
-        defer { if !transitionEnded { coreTransitions -= 1 } }
+    @discardableResult
+    private func startCore() async -> Bool {
+        guard settings.enabled else { return false }
         wantCore = true
+        return await applyCoreConfiguration(reloadReason: nil)
+    }
+
+    @discardableResult
+    private func reloadCore(reason: String) async -> Bool {
+        guard wantCore else { return true }
+        return await applyCoreConfiguration(reloadReason: reason)
+    }
+
+    private func applyCoreConfiguration(reloadReason: String?, loginUntil: Date? = nil) async -> Bool {
+        // 重叠的热更新可能乱序完成，直接换掉旧内核，避免它在最新配置生效后又切回旧规则
+        let canReload = reloadReason != nil && core.isRunning && !configState.applying
+        let attempt = configState.begin(hotReload: canReload, loginUntil: loginUntil)
         lastCoreTransition = Date()
+        nextRestartAt = nil
         epoch += 1
-        // 新内核的闸门要重新确认，确认前白名单不放行 TUN；旧内核的闸门缓存一并作废
         softGatesConfirmed = false
         gateGeneration += 1
         appliedGates = [:]
+        applyProtection()
         do {
             try core.writeConfig(buildYAML())
         } catch {
-            lastError = error.localizedDescription
-            log(.critical, "配置生成失败：\(error.localizedDescription)")
-            if !FileManager.default.fileExists(atPath: core.configPath) { return }
+            return failConfiguration(attempt, "配置写入或校验失败：\(error.localizedDescription)")
         }
+
+        if let reason = reloadReason, canReload {
+            let loaded = await api.reloadConfig(path: core.configPath)
+            guard configState.isCurrent(attempt) else { return false }
+            // 已有连接仍按旧规则出站，断开失败时也要重启
+            let flushed = loaded ? await api.flushConnections() : false
+            guard configState.isCurrent(attempt) else { return false }
+            if flushed && core.isRunning {
+                guard await confirmConfiguration(attempt) else { return false }
+                log(.info, "代理配置已更新（\(reason)）")
+                return true
+            }
+            log(.warning, "配置热更新或断开旧连接失败，改为重启内核（\(reason)）")
+            let replacement = configState.begin(loginUntil: loginUntil)
+            applyProtection()
+            return await launchConfiguredCore(replacement)
+        }
+        return await launchConfiguredCore(attempt)
+    }
+
+    private func launchConfiguredCore(_ attempt: Int) async -> Bool {
+        if core.isRunning {
+            engine.coreRestarted(now: Date())
+            core.stop()
+        }
+        apiUp = false
         do {
             try core.start()
             coreStartedAt = Date()
-            appliedGates = [:]
         } catch {
-            lastError = "内核启动失败：\(error.localizedDescription)"
-            log(.critical, lastError!)
-            nextRestartAt = Date().addingTimeInterval(restartBackoff)
-            return
+            return failConfiguration(attempt, "内核启动失败：\(error.localizedDescription)")
         }
-        for _ in 0..<40 {
-            if await api.version() != nil { apiUp = true; break }
+        let deadline = ContinuousClock.now + .seconds(6)
+        while ContinuousClock.now < deadline {
+            guard configState.isCurrent(attempt), core.isRunning else { break }
+            let version = await api.version()
+            guard configState.isCurrent(attempt) else { return false }
+            if version != nil && core.isRunning { return await confirmConfiguration(attempt) }
             try? await Task.sleep(for: .milliseconds(150))
         }
-        transitionEnded = true
-        coreTransitions -= 1
+        return failConfiguration(attempt, "内核未能确认新配置")
+    }
+
+    private func confirmConfiguration(_ attempt: Int) async -> Bool {
+        guard configState.isCurrent(attempt) else { return false }
+        configState.confirm(attempt)
+        apiUp = true
+        apiFailures = 0
+        appliedGates = [:]
         applyProtection()
         await applyGates()
+        guard configState.confirmedRevision == attempt, settings.enabled, wantCore else { return false }
+        guard configState.isConfirmed(attempt, coreRunning: core.isRunning, apiUp: apiUp) else {
+            return failConfiguration(attempt, "配置确认期间内核失去响应")
+        }
+        let now = Date()
+        if configState.loginExpired(attempt, now: now) {
+            // 临时直连规则已经载入，不等下一次健康检查，立即在锁定下恢复普通配置
+            log(.warning, "Wi-Fi 登录在等待闸门时已过期，正在恢复普通配置")
+            captiveUntil = nil
+            engine.update(config: fuseConfig(), now: now)
+            if await applyCoreConfiguration(reloadReason: nil) {
+                log(.info, "Wi-Fi 登录已过期，普通配置已恢复")
+            }
+            return false
+        }
+        if let until = configState.takeLoginDeadline(attempt) {
+            captiveUntil = until
+            engine.update(config: fuseConfig(), now: now)
+            applyProtection()
+        }
+        return true
+    }
+
+    private func failConfiguration(_ attempt: Int, _ message: String) -> Bool {
+        guard configState.isCurrent(attempt) || configState.confirmedRevision == attempt else { return false }
+        configState.fail(attempt, message: message)
+        apiUp = false
+        engine.handle(.health(coreUp: false, tunUp: false), now: Date())
+        applyProtection()
+        core.stop()
+        log(.critical, "\(message)，已停止内核，\(Int(restartBackoff)) 秒后重试")
+        nextRestartAt = Date().addingTimeInterval(restartBackoff)
+        restartBackoff = min(restartBackoff * 2, 30)
+        return false
     }
 
     private func coreExited(_ code: Int32) {
+        guard !core.isRunning else { return }
         apiUp = false
         epoch += 1
-        guard wantCore else { return }
+        guard wantCore, configState.phaseOverride == nil else { return }
         core.noteRestart()
         log(.warning, "代理内核意外退出（退出码 \(code)），\(Int(restartBackoff)) 秒后自动重启")
         engine.handle(.health(coreUp: false, tunUp: false), now: Date())
@@ -290,48 +369,11 @@ actor Guardian {
         restartBackoff = min(restartBackoff * 2, 30)
     }
 
-    /// 配置相关设置变化后重载；重载失败则整体重启内核
-    /// 返回 false 表示新配置没能写出，内核仍在用旧规则
-    @discardableResult
-    private func reloadCore(reason: String) async -> Bool {
-        guard wantCore else { return true }
-        coreTransitions += 1
-        var transitionEnded = false
-        defer { if !transitionEnded { coreTransitions -= 1 } }
-        epoch += 1
-        lastCoreTransition = Date()
-        softGatesConfirmed = false
-        gateGeneration += 1
-        appliedGates = [:]
-        applyProtection()
-        do {
-            try core.writeConfig(buildYAML())
-        } catch {
-            lastError = error.localizedDescription
-            log(.critical, "新配置未生效：\(error.localizedDescription)")
-            configApplyPending = true
-            return false
-        }
-        configApplyPending = false
-        if core.isRunning, await api.reloadConfig(path: core.configPath) {
-            log(.info, "代理配置已更新（\(reason)）")
-        } else {
-            log(.warning, "配置热更新失败，改为重启内核（\(reason)）\(api.lastReloadError.get().map { "：\($0)" } ?? "")")
-            core.stop()
-            await startCore()
-        }
-        appliedGates = [:]
-        await api.flushConnections()
-        transitionEnded = true
-        coreTransitions -= 1
-        await applyGates()
-        return true
-    }
-
     // MARK: - 防护执行
 
     private var desiredPF: PFPolicy {
         guard settings.enabled else { return .none }
+        if let policy = configState.policyOverride { return policy }
         let s = engine.snapshot
         let tun = tunInterface ?? runtime.tunDevice
         if s.tripped {
@@ -339,7 +381,7 @@ actor Guardian {
             // 大陆白名单：任何进程只能连大陆 IP；闸门确认 REJECT 之前连 TUN 都不放
             return .whitelist(tun: tun, allowTUN: softGatesConfirmed, cnTable: paths.cnTable, allow: allowIPs)
         }
-        // 关闭防泄漏层也始终封锁 IPv6 和明文 DNS
+        // 关闭防泄漏层也始终封锁公网 IPv6 和明文 DNS
         return settings.leakGuard ? .leakGuard(tun: tun) : .basic(tun: tun)
     }
 
@@ -425,8 +467,9 @@ actor Guardian {
     }
 
     /// 手动或自动重启内核：先清场 AI 进程，再按启动保护重新验证线路
-    private func restartCore(reason: String) async {
-        guard !restarting else { return }
+    @discardableResult
+    private func restartCore(reason: String) async -> Bool {
+        guard !restarting else { return false }
         restarting = true
         defer { restarting = false }
         log(.warning, "重启内核：\(reason)")
@@ -445,19 +488,20 @@ actor Guardian {
         lastAutoRestart = Date()
         fetcher.reset(port: runtime.probePort)
         lastResolvedNode = nil
-        await startCore()
+        return await startCore()
     }
 
     /// actor 在 await 期间可能处理别的请求，旧的放行写入可能晚于新的 REJECT 到达内核。
     /// 每次写完都重新核对期望值，不一致就再写一轮
     private func applyGates(flush: Bool = false) async {
-        guard apiUp else { return }
+        guard apiUp, let revision = configState.confirmedRevision else { return }
         for _ in 0..<3 {
             var stale = false
             for group in desiredGates().keys.sorted() {
                 guard let target = desiredGates()[group], appliedGates[group] != target else { continue }
                 let generation = gateGeneration
                 let ok = await api.select(group: group, proxy: target)
+                guard configState.confirmedRevision == revision, apiUp else { return }
                 // 写入期间内核重启/重载过：结果属于旧内核，不能记账
                 if generation != gateGeneration {
                     stale = true
@@ -474,25 +518,26 @@ actor Guardian {
         }
         // 切换闸门只影响新连接，熔断时必须掐断已有连接
         if flush { await api.flushConnections() }
-        guard softGatesReady() else { return }
+        guard configState.confirmedRevision == revision, softGatesReady() else { return }
         // 先确认熔断前的连接已全部断开再放行 TUN；await 期间可能又恢复/再熔断，回来后按同一代熔断重新核对
         let generation = gateGeneration
-        guard await api.flushConnections(), generation == gateGeneration, softGatesReady() else { return }
+        guard await api.flushConnections(), generation == gateGeneration,
+              configState.confirmedRevision == revision, softGatesReady() else { return }
         softGatesConfirmed = true
         applyProtection()
     }
 
     private func softGatesReady() -> Bool {
         let snap = engine.snapshot
-        return snap.tripped && !snap.hard && !softGatesConfirmed && coreTransitions == 0
+        return snap.tripped && !snap.hard && !softGatesConfirmed && configState.phaseOverride == nil
             && appliedGates[GroupName.gateAI] == "REJECT" && appliedGates[GroupName.gateMain] == "REJECT"
     }
 
-    /// 守护开启时关闭系统 IPv6、锁定系统 DNS；关闭时恢复。开发模式不动系统配置
+    /// 守护开启时限制公网 IPv6、锁定系统 DNS，关闭时恢复，开发模式不动系统配置
     private func syncSystemNetwork() {
         guard !dev else { return }
         if settings.enabled && settings.disableSystemIPv6 {
-            let skipped = ipv6Switch.disableAll()
+            let skipped = ipv6Switch.restrictToLinkLocal()
             if !skipped.isEmpty {
                 log(.warning, "以下网络服务的 IPv6 为手动配置或无法修改，仅靠防火墙封锁：\(skipped.joined(separator: "、"))")
             }
@@ -510,16 +555,10 @@ actor Guardian {
 
     private func tick() async {
         let now = Date()
-        if let until = captiveUntil, now >= until {
-            captiveUntil = nil
-            log(.info, "Wi-Fi 登录模式结束，恢复正常出站")
-            engine.update(config: fuseConfig(), now: now)
-            applyProtection()
-            await reloadCore(reason: "Wi-Fi 登录结束")
-        }
+        if let until = captiveUntil, now >= until { _ = await endCaptiveLogin() }
         guard settings.enabled else { return }
 
-        if wantCore, !core.isRunning, let at = nextRestartAt, now >= at {
+        if wantCore, !configState.applying, !core.isRunning, let at = nextRestartAt, now >= at {
             nextRestartAt = nil
             await startCore()
         }
@@ -535,7 +574,6 @@ actor Guardian {
                 if apiFailures >= 5 {
                     log(.warning, "代理内核没有响应，已强制重启")
                     apiFailures = 0
-                    core.stop()
                     core.noteRestart()
                     await startCore()
                 }
@@ -825,7 +863,7 @@ actor Guardian {
         pf.releaseForcedLockdown()
         applyProtection()
         log(.info, "网络已切换（\(primary ?? "无网络")），重新验证线路")
-        // 新接入的网卡（USB 网卡、手机热点）也要关 IPv6、锁 DNS
+        // 新接入的网卡（USB 网卡、手机热点）也要限制公网 IPv6、锁 DNS
         syncSystemNetwork()
         lastIPv6Check = nil
         await api.flushConnections()
@@ -880,7 +918,11 @@ actor Guardian {
             runtime.hasSubscription = true
             engine.update(config: fuseConfig(), now: Date())
             applyProtection()
-            await reloadCore(reason: "导入订阅")
+            guard await reloadCore(reason: "导入订阅") else {
+                throw NSError(domain: "AIGuard", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: configState.failure ?? "配置已变更，请检查最新状态",
+                ])
+            }
         } else if apiUp {
             _ = await api.reloadProvider(GroupName.providerName)
         }
@@ -948,6 +990,7 @@ actor Guardian {
             log(.info, "订阅已更新，\(settings.subscription?.nodeCount ?? parsed.nodeCount) 个节点")
             return IPCResponse(status: snapshotStatus())
         } catch {
+            guard settings.subscription == sub else { return .failure(error.localizedDescription) }
             sub.lastError = error.localizedDescription
             settings.subscription = sub
             saveSettings()
@@ -989,7 +1032,7 @@ actor Guardian {
             saveSettings()
             engine.update(config: fuseConfig(), now: Date())
             applyProtection()
-            await reloadCore(reason: "移除订阅")
+            guard await reloadCore(reason: "移除订阅") else { return configurationError() }
             log(.info, "订阅已移除，进入直连阻断模式")
             return IPCResponse(status: snapshotStatus())
         case .tripFuse:
@@ -1002,16 +1045,20 @@ actor Guardian {
             applyProtection()
             return IPCResponse(status: snapshotStatus())
         case .captiveLogin(let minutes):
-            captiveUntil = Date().addingTimeInterval(TimeInterval(min(max(minutes, 1), 10) * 60))
-            log(.info, "Wi-Fi 登录模式：\(min(max(minutes, 1), 10)) 分钟内直连，AI 仍被阻断")
-            engine.update(config: fuseConfig(), now: Date())
-            applyProtection()
-            await reloadCore(reason: "Wi-Fi 登录")
+            guard settings.enabled, wantCore else { return .failure("守护已关闭") }
+            let duration = min(max(minutes, 1), 10)
+            let until = Date().addingTimeInterval(TimeInterval(duration * 60))
+            guard await applyCoreConfiguration(reloadReason: "Wi-Fi 登录", loginUntil: until) else {
+                if Date() >= until {
+                    let detail = configState.failure.map { "，当前配置未生效（\($0)）" } ?? ""
+                    return IPCResponse(ok: false, error: "Wi-Fi 登录已过期\(detail)", status: snapshotStatus())
+                }
+                return configurationError()
+            }
+            log(.info, "Wi-Fi 登录模式：\(duration) 分钟内直连，AI 仍被阻断")
             return IPCResponse(status: snapshotStatus())
         case .endCaptiveLogin:
-            guard captiveUntil != nil else { return IPCResponse(status: snapshotStatus()) }
-            captiveUntil = Date()
-            await tick()
+            guard await endCaptiveLogin() else { return configurationError() }
             return IPCResponse(status: snapshotStatus())
         case .controllerInfo:
             return IPCResponse(controller: ControllerInfo(baseURL: api.base.absoluteString, secret: runtime.secret,
@@ -1035,9 +1082,23 @@ actor Guardian {
             guard settings.enabled else { return .failure("守护已关闭") }
             guard !restarting else { return .failure("内核正在重启") }
             autoRestartCount = 0
-            await restartCore(reason: "用户手动重启")
-            return apiUp ? IPCResponse(status: snapshotStatus()) : .failure("内核没有启动成功，查看「事件」页的原因")
+            guard await restartCore(reason: "用户手动重启") else { return configurationError() }
+            return IPCResponse(status: snapshotStatus())
         }
+    }
+
+    private func endCaptiveLogin() async -> Bool {
+        guard captiveUntil != nil || configState.pendingLoginUntil != nil else { return true }
+        captiveUntil = nil
+        engine.update(config: fuseConfig(), now: Date())
+        applyProtection()
+        guard await reloadCore(reason: "Wi-Fi 登录结束") else { return false }
+        log(.info, "Wi-Fi 登录模式结束，恢复正常出站")
+        return true
+    }
+
+    private func configurationError() -> IPCResponse {
+        IPCResponse(ok: false, error: configState.failure ?? "配置已变更，请检查最新状态", status: snapshotStatus())
     }
 
     /// 返回 nil 表示已生效；否则是给用户看的失败原因（设置本身已保存）
@@ -1056,10 +1117,13 @@ actor Guardian {
                 log(.info, "守护已开启")
                 engine = FuseEngine(config: fuseConfig(), now: Date(), startTripped: true)
                 applyProtection()
-                await startCore()
+                guard await startCore() else { return configState.failure ?? "配置已变更，请检查最新状态" }
             } else {
                 log(.warning, "守护已关闭：防火墙、TUN、DNS 锁定全部撤销，AI 不再受保护")
                 wantCore = false
+                configState.cancel()
+                captiveUntil = nil
+                nextRestartAt = nil
                 core.stop()
                 apiUp = false
                 engine.handle(.reset, now: Date())
@@ -1075,12 +1139,14 @@ actor Guardian {
             || old.customDirectDomains != new.customDirectDomains || old.customProxyDomains != new.customProxyDomains
             || old.mixedPort != new.mixedPort
             || old.forbiddenRegions != new.forbiddenRegions
-        var failure: String?
-        if configChanged || configApplyPending, !(await reloadCore(reason: "设置变更")) {
-            failure = "设置已保存，但新规则没能生效（\(lastError ?? "配置写入失败")），内核仍按旧规则运行"
+        if configChanged || configState.failure != nil {
+            guard await reloadCore(reason: "设置变更") else {
+                return "设置已保存，但新规则尚未生效（\(configState.failure ?? "配置已变更")）"
+            }
+        } else {
+            await applyGates()
         }
-        await applyGates()
-        return failure
+        return nil
     }
 
     // MARK: - 状态与持久化
@@ -1093,6 +1159,7 @@ actor Guardian {
         let snap = engine.snapshot
         var s = GuardStatus()
         if !settings.enabled { s.phase = .disabled }
+        else if let phase = configState.phaseOverride { s.phase = phase }
         else if snap.tripped { s.phase = .tripped }
         else if !apiUp { s.phase = wantCore ? .starting : .error }
         // 防火墙层加载失败或锚点失效时只剩内核闸门一层，不能显示「已受保护」
@@ -1109,7 +1176,7 @@ actor Guardian {
         s.tunInterface = tunInterface
         s.pfPolicy = pf.current.name
         s.ipv6Blocked = ipv6Blocked
-        s.ipv6DisabledServices = ipv6Switch.disabledCount
+        s.ipv6DisabledServices = ipv6Switch.restrictedCount
         s.dnsLockedServices = dnsLock.lockedCount
         s.exit = exitStatus
         s.heartbeatAlive = heartbeatAlive
@@ -1118,7 +1185,7 @@ actor Guardian {
         s.conflicts = conflicts
         s.subscription = settings.subscription
         s.captiveUntil = captiveUntil
-        s.lastError = lastError
+        s.lastError = configState.failure ?? lastError
         s.nodeCount = nodeCount
         s.updatedAt = Date()
         return s

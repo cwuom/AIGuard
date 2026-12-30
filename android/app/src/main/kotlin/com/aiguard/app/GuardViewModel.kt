@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.aiguard.core.GroupName
+import com.aiguard.core.GuardPhase
 import com.aiguard.core.GuardEvent
 import com.aiguard.core.GuardSettings
 import com.aiguard.core.GuardStatus
@@ -21,6 +22,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.serialization.SerializationException
 import java.io.IOException
 
 sealed interface DaemonState {
@@ -33,6 +35,14 @@ sealed interface DaemonState {
     data object Connected : DaemonState
 }
 
+/** 只有同一次读取返回的设置和运行状态都已确认，才解除上次更新的警告 */
+internal fun IpcResponse.confirmsSettings(expected: GuardSettings): Boolean {
+    val current = status ?: return false
+    if (!ok || settings != expected || current.tetherIssue != null) return false
+    if (!expected.enabled) return current.phase == GuardPhase.DISABLED && !current.coreRunning
+    return current.coreRunning && (current.phase == GuardPhase.PROTECTED || current.phase == GuardPhase.TRIPPED)
+}
+
 class GuardViewModel(app: Application) : AndroidViewModel(app) {
     private val client = DaemonClient(app)
     private val installer = RootInstaller(app, client)
@@ -43,6 +53,8 @@ class GuardViewModel(app: Application) : AndroidViewModel(app) {
     val status: StateFlow<GuardStatus?> = _status.asStateFlow()
     private val _settings = MutableStateFlow<GuardSettings?>(null)
     val settings: StateFlow<GuardSettings?> = _settings.asStateFlow()
+    private val _settingsUnconfirmed = MutableStateFlow(false)
+    val settingsUnconfirmed: StateFlow<Boolean> = _settingsUnconfirmed.asStateFlow()
     private val _events = MutableStateFlow<List<GuardEvent>>(emptyList())
     val events: StateFlow<List<GuardEvent>> = _events.asStateFlow()
 
@@ -54,6 +66,7 @@ class GuardViewModel(app: Application) : AndroidViewModel(app) {
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val messages: SharedFlow<String> = _messages.asSharedFlow()
 
+    private var actionRevision = 0L
     private var eventsCursor = 0
     private var eventsGeneration: String? = null
     private var controller: MihomoApi? = null
@@ -86,22 +99,38 @@ class GuardViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         try {
+            val revision = actionRevision
             val r = client.request(IpcRequest.Status, timeoutMs = 5000)
+            if (revision != actionRevision) return
             if (!r.ok && r.error?.startsWith("认证失败") == true) {
                 _daemon.value = DaemonState.AuthFailed
                 return
             }
             r.status?.let { _status.value = it }
             _daemon.value = DaemonState.Connected
-            if (_settings.value == null) client.request(IpcRequest.GetSettings).settings?.let { _settings.value = it }
+            if (_busy.value == null && (_settings.value == null || _settingsUnconfirmed.value)) {
+                refreshSettings(revision)
+            }
             if (withEvents) loadEvents()
         } catch (e: CancellationException) {
             throw e
         } catch (e: IOException) {
             _daemon.value = DaemonState.Unreachable(e.message ?: "连接失败")
             controller = null
-        } catch (e: kotlinx.serialization.SerializationException) {
+        } catch (e: SerializationException) {
             _daemon.value = DaemonState.Unreachable("守护进程版本与 App 不兼容，请升级守护进程")
+        }
+    }
+
+    private suspend fun refreshSettings(revision: Long) {
+        val response = client.request(IpcRequest.GetSettings)
+        val saved = response.settings ?: return
+        if (revision != actionRevision || _busy.value != null || !response.ok) return
+        val expected = _settings.value ?: saved
+        _settings.value = saved
+        if (response.confirmsSettings(expected)) {
+            _status.value = response.status
+            _settingsUnconfirmed.value = false
         }
     }
 
@@ -125,13 +154,19 @@ class GuardViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 统一执行控制请求：失败时弹出原因，成功时用返回的状态刷新界面 */
     private fun act(label: String, req: IpcRequest, success: String? = null, after: (IpcResponse) -> Unit = {}) {
-        if (_busy.value != null) return
+        if (!_busy.compareAndSet(null, label)) {
+            if (req is IpcRequest.UpdateSettings) _messages.tryEmit("正在执行其他操作，本次设置未保存，请稍后重试")
+            return
+        }
+        actionRevision++
         viewModelScope.launch {
-            _busy.value = label
+            var confirmed = false
             try {
                 val r = client.request(req, timeoutMs = 60_000)
                 r.status?.let { _status.value = it }
-                r.settings?.let { _settings.value = it }
+                if (r.settings != null || req is IpcRequest.UpdateSettings) _settings.value = r.settings
+                // 硬件设置需要等待共享停止，实时状态会持续提示，恢复后自动清除
+                confirmed = r.settings != null && (r.ok || (r.error != null && r.error == r.status?.tetherIssue))
                 if (r.ok) {
                     success?.let { _messages.tryEmit(it) }
                     after(r)
@@ -141,8 +176,15 @@ class GuardViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: IOException) {
+                // 请求可能已到达守护进程，下一轮重新读取，避免用过期设置覆盖已保存的开关
+                if (req is IpcRequest.UpdateSettings) _settings.value = null
                 _messages.tryEmit("$label 失败：${e.message}")
+            } catch (e: SerializationException) {
+                if (req is IpcRequest.UpdateSettings) _settings.value = null
+                _messages.tryEmit("无法确认操作结果，请检查守护进程版本")
             } finally {
+                // 配置可以已保存但重载失败，界面需要持续提醒，不能只弹一次错误
+                if (req is IpcRequest.UpdateSettings) _settingsUnconfirmed.value = !confirmed
                 _busy.value = null
             }
         }
@@ -152,9 +194,8 @@ class GuardViewModel(app: Application) : AndroidViewModel(app) {
         val cur = _settings.value ?: return
         val next = transform(cur)
         if (next == cur) return
-        // 先乐观更新，失败时守护进程返回的设置会覆盖回来
-        _settings.value = next
-        act("保存设置", IpcRequest.UpdateSettings(next))
+        // 开关只显示守护进程确认的值，共享密码也由守护进程管理
+        act("保存设置", IpcRequest.UpdateSettings(next.copy(lanProxyPassword = "")))
     }
 
     fun importSubscription(url: String) = act("导入", IpcRequest.ImportSubscription(url.trim()), "已导入")
@@ -175,6 +216,7 @@ class GuardViewModel(app: Application) : AndroidViewModel(app) {
     fun installDaemon() {
         if (_busy.value != null) return
         viewModelScope.launch {
+            actionRevision++
             _busy.value = "安装守护进程"
             try {
                 val root = installer.checkRoot()
@@ -187,6 +229,7 @@ class GuardViewModel(app: Application) : AndroidViewModel(app) {
                 if (r.ok) {
                     _messages.tryEmit("守护进程已安装，开机会自动启动")
                     _settings.value = null
+                    _settingsUnconfirmed.value = false
                     controller = null
                     _daemon.value = DaemonState.Checking
                 }
@@ -199,6 +242,7 @@ class GuardViewModel(app: Application) : AndroidViewModel(app) {
     fun uninstallDaemon(purge: Boolean) {
         if (_busy.value != null) return
         viewModelScope.launch {
+            actionRevision++
             _busy.value = "卸载守护进程"
             try {
                 val r = installer.uninstall(purge)

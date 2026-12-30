@@ -132,7 +132,7 @@ public struct GuardSettings: Codable, Sendable, Equatable {
     public var leakGuard = true
     /// 直连模式只放行大陆域名/IP，其余全部拒绝：名单外的 AI 服务也无法直连
     public var directOnlyMainland = true
-    /// 守护开启时在系统层面关闭各网络服务的 IPv6，关闭守护时恢复原设置
+    /// 守护开启时将自动配置的 IPv6 限制为链路本地，关闭守护时恢复原设置
     public var disableSystemIPv6 = true
     /// 守护开启时把各网络服务的系统 DNS 锁定到 TUN，关闭守护时恢复
     public var lockSystemDNS = true

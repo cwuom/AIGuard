@@ -238,8 +238,6 @@ public enum MihomoConfigBuilder {
     public static func rules(settings s: GuardSettings, mode: ProxyMode, captive: Bool = false) -> [String] {
         var r: [String] = []
         for cidr in privateCIDRs { r.append("IP-CIDR,\(cidr),DIRECT,no-resolve") }
-        r.append("DOMAIN-SUFFIX,local,DIRECT")
-        r.append("DOMAIN-SUFFIX,lan,DIRECT")
 
         let aiTarget = mode == .proxy ? GroupName.gateAI : "REJECT"
         if mode == .proxy {
@@ -249,6 +247,8 @@ public enum MihomoConfigBuilder {
         for line in AIRuleCatalog.ruleLines(disabled: s.disabledAICategories, custom: s.customAIDomains) {
             r.append(line.hasPrefix("IP-CIDR") ? "\(line),\(aiTarget),no-resolve" : "\(line),\(aiTarget)")
         }
+        r.append("DOMAIN-SUFFIX,local,DIRECT")
+        r.append("DOMAIN-SUFFIX,lan,DIRECT")
         for d in s.customDirectDomains { r.append("DOMAIN-SUFFIX,\(d),\(GroupName.gateDirect)") }
         if mode == .proxy {
             // WebRTC 防泄漏：网页可以让浏览器向大陆的 STUN/TURN 服务器发 UDP，直连就会把本机真实 IP 回报给网页。
@@ -282,7 +282,12 @@ public enum MihomoConfigBuilder {
         y.line("  - name: \(q(name))")
         y.line("    type: \(type)")
         if !proxies.isEmpty { y.line("    proxies: [\(proxies.map(q).joined(separator: ", "))]") }
-        if use { y.line("    use: [\(q(GroupName.providerName))]") }
+        if use {
+            y.line("    use: [\(q(GroupName.providerName))]")
+            // 节点名无法判断是否直连，过滤后为空时也不能回退到内核默认的 COMPATIBLE
+            y.line("    exclude-type: direct")
+            y.line("    empty-fallback: REJECT")
+        }
         if let exclude { y.line("    exclude-filter: \(q(exclude))") }
         for e in extra { y.line("    \(e)") }
     }

@@ -47,14 +47,15 @@ struct CommandResult {
 enum Shell {
     /// 同步执行并带超时；超时后杀进程，避免 pfctl/mihomo -t 卡死守护进程
     @discardableResult
-    static func run(_ path: String, _ args: [String], timeout: TimeInterval = 10) -> CommandResult {
+    static func run(_ path: String, _ args: [String], timeout: TimeInterval = 10,
+                    input: FileHandle = .nullDevice) -> CommandResult {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
         p.arguments = args
         let out = Pipe(), err = Pipe()
         p.standardOutput = out
         p.standardError = err
-        p.standardInput = FileHandle.nullDevice
+        p.standardInput = input
         do { try p.run() } catch { return CommandResult(status: -1, stdout: "", stderr: "\(error)") }
         let group = DispatchGroup()
         let outBox = DataBox(), errBox = DataBox()
@@ -142,6 +143,28 @@ final class PFController: @unchecked Sendable {
         }
     }
 
+    private func loadRules(_ text: String, policy: PFPolicy) -> CommandResult {
+        let args = ["-a", PFRulesBuilder.anchor, "-f"]
+        do {
+            try text.write(toFile: rulesPath, atomically: true, encoding: .utf8)
+            return Shell.run("/sbin/pfctl", args + [rulesPath])
+        } catch {
+            // 配置和 PF 规则在同一个卷上，磁盘写满时也得能加载这份固定的小规则
+            Log.write("写入 pf 规则失败: \(error)")
+            guard policy == .lockdown, text.utf8.count <= 4096 else {
+                return CommandResult(status: -1, stdout: "", stderr: error.localizedDescription)
+            }
+            let pipe = Pipe()
+            do {
+                try pipe.fileHandleForWriting.write(contentsOf: Data(text.utf8))
+                try pipe.fileHandleForWriting.close()
+                return Shell.run("/sbin/pfctl", args + ["-"], input: pipe.fileHandleForReading)
+            } catch {
+                return CommandResult(status: -1, stdout: "", stderr: error.localizedDescription)
+            }
+        }
+    }
+
     @discardableResult
     func apply(_ requested: PFPolicy, force: Bool = false) -> Bool {
         lock.lock()
@@ -163,13 +186,7 @@ final class PFController: @unchecked Sendable {
         }
         ensureEnabled()
         let text = PFRulesBuilder.rules(for: policy)
-        do {
-            try text.write(toFile: rulesPath, atomically: true, encoding: .utf8)
-        } catch {
-            Log.write("写入 pf 规则失败: \(error)")
-            return false
-        }
-        let r = Shell.run("/sbin/pfctl", ["-a", PFRulesBuilder.anchor, "-f", rulesPath])
+        let r = loadRules(text, policy: policy)
         guard r.status == 0 else {
             let err = r.stderr.split(separator: "\n").filter { !$0.contains("Use of -f option") && !$0.contains("present in the main")
                 && !$0.contains("/etc/pf.conf") }.prefix(2).joined(separator: " ")
@@ -536,52 +553,47 @@ enum AppCloser {
 final class SystemIPv6Switch: @unchecked Sendable {
     private let backup: ServiceBackup
     private let lock = NSLock()
-    private(set) var disabledCount = 0
+    private(set) var restrictedCount = 0
 
     init(supportDir: String) {
         backup = ServiceBackup(path: supportDir + "/ipv6-backup.tsv")
     }
 
-    /// Automatic / LinkLocal / Off / Manual / Unknown
-    private func mode(of service: String) -> String {
-        let info = Shell.run(NetworkServices.tool, ["-getinfo", service]).stdout
-        guard let line = info.split(separator: "\n").first(where: { $0.hasPrefix("IPv6:") }) else { return "Unknown" }
-        let v = line.dropFirst(5).trimmingCharacters(in: .whitespaces).lowercased()
-        if v.hasPrefix("automatic") { return "Automatic" }
-        if v.hasPrefix("off") { return "Off" }
-        if v.contains("link") { return "LinkLocal" }
-        if v.hasPrefix("manual") { return "Manual" }
-        return "Unknown"
+    private func mode(of service: String) -> IPv6ServiceMode {
+        let result = Shell.run(NetworkServices.tool, ["-getinfo", service])
+        return result.status == 0 ? IPv6ServiceMode(info: result.stdout) : .unknown
     }
 
-    /// 关闭所有启用服务的 IPv6，返回无法处理的服务（手动配置的不动，避免丢失地址）
+    /// 保留 Xcode 和 Bonjour 需要的链路本地地址，避免给自动配置的服务分配公网 IPv6
     @discardableResult
-    func disableAll() -> [String] {
+    func restrictToLinkLocal() -> [String] {
         lock.lock()
         defer { lock.unlock() }
         var saved = backup.read()
         var skipped: [String] = []
-        var toDisable: [String] = []
+        var changes: [(service: String, argument: String)] = []
         var count = 0
         for svc in NetworkServices.list() {
-            let m = mode(of: svc)
-            switch m {
-            case "Off": count += 1
-            case "Automatic", "LinkLocal":
-                if saved[svc] == nil { saved[svc] = m }
-                toDisable.append(svc)
-            default: skipped.append(svc)
+            let current = mode(of: svc)
+            let change = current.protection(saved: saved[svc])
+            saved[svc] = change.backup
+            if let argument = change.argument {
+                changes.append((svc, argument))
+            } else if current == .linkLocal || current == .off {
+                count += 1
+            } else {
+                skipped.append(svc)
             }
         }
         guard backup.write(saved) else {
-            // 备份没落盘就不关系统 IPv6，改由防火墙封锁
-            disabledCount = count
-            return skipped + toDisable
+            // 备份没落盘就不改系统 IPv6，改由防火墙封锁
+            restrictedCount = count
+            return skipped + changes.map(\.service)
         }
-        for svc in toDisable {
-            if Shell.run(NetworkServices.tool, ["-setv6off", svc]).status == 0 { count += 1 } else { skipped.append(svc) }
+        for (service, argument) in changes {
+            if Shell.run(NetworkServices.tool, [argument, service]).status == 0 { count += 1 } else { skipped.append(service) }
         }
-        disabledCount = count
+        restrictedCount = count
         return skipped
     }
 
@@ -591,11 +603,14 @@ final class SystemIPv6Switch: @unchecked Sendable {
         var saved = backup.read()
         let services = Set(NetworkServices.list())
         for (svc, m) in saved where services.contains(svc) {
-            let flag = m == "LinkLocal" ? "-setv6LinkLocal" : "-setv6automatic"
-            if Shell.run(NetworkServices.tool, [flag, svc]).status == 0 { saved[svc] = nil }
+            let current = mode(of: svc)
+            guard current != .unknown else { continue }
+            if let flag = current.restoreArgument(saved: m),
+               Shell.run(NetworkServices.tool, [flag, svc]).status != 0 { continue }
+            saved[svc] = nil
         }
         backup.write(saved)
-        disabledCount = 0
+        restrictedCount = 0
     }
 }
 

@@ -50,6 +50,7 @@ object Ports {
     const val PROBE = 17892
     const val DIRECT_PROBE = 17893
     const val DNS = 1053
+    const val LAN_PROXY = 7890
     const val DAEMON = 19190
 }
 
@@ -122,12 +123,17 @@ object MihomoConfigBuilder {
         y.line("  store-selected: true")
         y.line("  store-fake-ip: true")
 
-        // TUN 接管全部流量（含 root 与系统进程）；绕过 TUN 的流量由防火墙兜底拒绝
+        // Android 上 lo 匹配本机发起的连接，其他入口留给 netd 处理热点转发
         y.line("tun:")
         y.line("  enable: true")
         y.line("  stack: mixed")
         y.line("  device: ${q(rt.tunDevice)}")
         y.line("  auto-route: true")
+        if (!s.hotspotProxy) {
+            y.line("  include-interface: [\"lo\"]")
+            // 热点 DNS 转发进程需要返回真实地址，否则客户端拿到 fake-ip 却没有对应的隧道路由
+            if (!s.hotspotGuard) y.line("  exclude-uid: [${FirewallBuilder.AID_DNS_TETHER}]")
+        }
         y.line("  auto-detect-interface: true")
         y.line("  dns-hijack: [${q("any:53")}, ${q("tcp://any:53")}]")
 
@@ -231,6 +237,18 @@ object MihomoConfigBuilder {
         if (rt.hasSubscription) listener("aiguard-probe", rt.probePort, GroupName.PROXY)
         listener("aiguard-direct", rt.directProbePort, "DIRECT")
 
+        if (s.shareLanProxy && s.lanProxyPassword.isNotBlank()) {
+            // 独立监听器才能只开 TCP，避免给不带账号验证的 SOCKS UDP 开入口
+            val target = if (mode == ProxyMode.PROXY) GroupName.GATE_MAIN else "REJECT"
+            y.line("  - name: \"aiguard-lan\"")
+            y.line("    type: mixed")
+            y.line("    listen: \"0.0.0.0\"")
+            y.line("    port: ${Ports.LAN_PROXY}")
+            y.line("    udp: false")
+            y.line("    proxy: ${q(target)}")
+            y.line("    users: [{username: \"lan\", password: ${q(s.lanProxyPassword)}}]")
+        }
+
         y.list("rules", rules(s, mode, captive))
         return y.text
     }
@@ -243,8 +261,6 @@ object MihomoConfigBuilder {
     fun rules(s: GuardSettings, mode: ProxyMode, captive: Boolean = false): List<String> {
         val r = mutableListOf<String>()
         for (cidr in privateCIDRs) r.add("IP-CIDR,$cidr,DIRECT,no-resolve")
-        r.add("DOMAIN-SUFFIX,local,DIRECT")
-        r.add("DOMAIN-SUFFIX,lan,DIRECT")
 
         val aiTarget = if (mode == ProxyMode.PROXY) GroupName.GATE_AI else "REJECT"
         if (mode == ProxyMode.PROXY) {
@@ -254,6 +270,14 @@ object MihomoConfigBuilder {
         for (line in AIRuleCatalog.ruleLines(s.disabledAICategories, s.customAIDomains)) {
             r.add(if (line.startsWith("IP-CIDR")) "$line,$aiTarget,no-resolve" else "$line,$aiTarget")
         }
+        if (s.hotspotProxy && s.hotspotGuard) {
+            // 转发包保留客户端源地址，本机 TUN 源地址为 172.19.0.1
+            // 无法从 IP 判断是否属于 AI 的公网请求也不能命中自定义直连或大陆白名单
+            val target = if (mode == ProxyMode.PROXY && !captive) GroupName.GATE_MAIN else "REJECT"
+            r.add("AND,((IN-TYPE,TUN),(NOT,((SRC-IP-CIDR,${CoreRuntime.TUN_ADDRESS}/32)))),$target")
+        }
+        r.add("DOMAIN-SUFFIX,local,DIRECT")
+        r.add("DOMAIN-SUFFIX,lan,DIRECT")
         for (d in s.customDirectDomains) r.add("DOMAIN-SUFFIX,$d,${GroupName.GATE_DIRECT}")
         if (mode == ProxyMode.PROXY) {
             // WebRTC 防泄漏：网页可以让浏览器向大陆的 STUN/TURN 服务器发 UDP，直连就会把本机真实 IP 回报给网页。
@@ -290,7 +314,12 @@ object MihomoConfigBuilder {
         y.line("  - name: ${q(name)}")
         y.line("    type: $type")
         if (proxies.isNotEmpty()) y.line("    proxies: [${proxies.joinToString(", ") { q(it) }}]")
-        if (use) y.line("    use: [${q(GroupName.PROVIDER)}]")
+        if (use) {
+            y.line("    use: [${q(GroupName.PROVIDER)}]")
+            // 节点名无法判断是否直连，过滤后为空时也不能回退到内核默认的 COMPATIBLE
+            y.line("    exclude-type: direct")
+            y.line("    empty-fallback: REJECT")
+        }
         if (exclude != null) y.line("    exclude-filter: ${q(exclude)}")
         for (e in extra) y.line("    $e")
     }

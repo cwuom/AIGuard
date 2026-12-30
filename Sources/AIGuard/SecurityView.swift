@@ -57,11 +57,11 @@ struct SecurityView: View {
                     GlassCard {
                         VStack(alignment: .leading, spacing: 12) {
                             Toggle(isOn: bind(\.leakGuard)) {
-                                SectionHeader(title: "防泄漏防火墙", subtitle: "平时就用 pf 拦截绕过 TUN 的直连流量；IPv6 与明文 DNS 不论开关始终封锁；守护进程崩溃时规则仍然保留")
+                                SectionHeader(title: "防泄漏防火墙", subtitle: "用 pf 拦截绕过 TUN 的直连流量。守护期间始终拦截公网 IPv6 和明文 DNS 泄漏，保留 iPhone 调试需要的本地通信。守护进程崩溃时规则仍然保留")
                             }
                             .toggleStyle(.switch)
                             switchRow("直连模式只放行大陆网站（名单外的 AI 也无法直连）", \.directOnlyMainland)
-                            switchRow("守护开启时关闭系统 IPv6（关闭守护或卸载时恢复）", \.disableSystemIPv6)
+                            switchRow("将自动配置的 IPv6 限为链路本地（关闭守护或卸载时恢复）", \.disableSystemIPv6)
                             switchRow("守护开启时锁定系统 DNS 到 TUN（关闭守护或卸载时恢复）", \.lockSystemDNS)
                             HStack {
                                 Text("本地代理端口")
