@@ -3,6 +3,33 @@ import Testing
 @testable import AIGuardCore
 
 struct CoreConfigurationTests {
+    @Test func loginExpiresAtTheDeadlineEvenWhenGateConfirmationIsLate() {
+        var state = CoreConfigurationState()
+        let until = Date(timeIntervalSince1970: 300)
+        let attempt = state.begin(loginUntil: until)
+        state.confirm(attempt)
+        #expect(!state.loginExpired(attempt, now: until.addingTimeInterval(-0.001)))
+        #expect(state.loginExpired(attempt, now: until))
+        #expect(state.loginExpired(attempt, now: until.addingTimeInterval(1)))
+        let restore = state.begin()
+        #expect(state.pendingLoginUntil == nil)
+        state.fail(restore, message: "恢复失败")
+        #expect(state.policyOverride == .lockdown)
+        #expect(state.failure == "恢复失败")
+    }
+
+    @Test func expiredRequestCannotRestoreOverNewerLogin() {
+        var state = CoreConfigurationState()
+        let until = Date(timeIntervalSince1970: 300)
+        let old = state.begin(loginUntil: until)
+        state.confirm(old)
+        let newer = state.begin(loginUntil: until)
+        state.confirm(newer)
+        #expect(!state.loginExpired(old, now: until))
+        #expect(state.pendingLoginUntil == until)
+        #expect(state.loginExpired(newer, now: until))
+    }
+
     @Test func onlyCurrentLoginMayCommitItsDeadline() {
         var state = CoreConfigurationState()
         let until = Date(timeIntervalSince1970: 300)

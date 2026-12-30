@@ -39,6 +39,11 @@ package struct CoreConfigurationState: Sendable {
         confirmedRevision == attempt && coreRunning && apiUp
     }
 
+    package func loginExpired(_ attempt: Int, now: Date) -> Bool {
+        guard confirmedRevision == attempt, let until = pendingLoginUntil else { return false }
+        return now >= until
+    }
+
     package mutating func takeLoginDeadline(_ attempt: Int) -> Date? {
         guard confirmedRevision == attempt else { return nil }
         defer { pendingLoginUntil = nil }

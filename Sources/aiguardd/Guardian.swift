@@ -324,9 +324,20 @@ actor Guardian {
         guard configState.isConfirmed(attempt, coreRunning: core.isRunning, apiUp: apiUp) else {
             return failConfiguration(attempt, "配置确认期间内核失去响应")
         }
+        let now = Date()
+        if configState.loginExpired(attempt, now: now) {
+            // 临时直连规则已经载入，不等下一次健康检查，立即在锁定下恢复普通配置
+            log(.warning, "Wi-Fi 登录在等待闸门时已过期，正在恢复普通配置")
+            captiveUntil = nil
+            engine.update(config: fuseConfig(), now: now)
+            if await applyCoreConfiguration(reloadReason: nil) {
+                log(.info, "Wi-Fi 登录已过期，普通配置已恢复")
+            }
+            return false
+        }
         if let until = configState.takeLoginDeadline(attempt) {
             captiveUntil = until
-            engine.update(config: fuseConfig(), now: Date())
+            engine.update(config: fuseConfig(), now: now)
             applyProtection()
         }
         return true
@@ -1038,6 +1049,10 @@ actor Guardian {
             let duration = min(max(minutes, 1), 10)
             let until = Date().addingTimeInterval(TimeInterval(duration * 60))
             guard await applyCoreConfiguration(reloadReason: "Wi-Fi 登录", loginUntil: until) else {
+                if Date() >= until {
+                    let detail = configState.failure.map { "，当前配置未生效（\($0)）" } ?? ""
+                    return IPCResponse(ok: false, error: "Wi-Fi 登录已过期\(detail)", status: snapshotStatus())
+                }
                 return configurationError()
             }
             log(.info, "Wi-Fi 登录模式：\(duration) 分钟内直连，AI 仍被阻断")

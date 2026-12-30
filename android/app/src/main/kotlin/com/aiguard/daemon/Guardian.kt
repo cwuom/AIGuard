@@ -102,7 +102,8 @@ class Guardian(private val selfPackage: String, private val version: String) {
     private var nodeCount: Int? = null
 
     /** 单调时钟（elapsedRealtime，深睡眠也计时） */
-    private var captiveUntil: Long? = null
+    private val login = CaptiveLogin(::mono, ::snapshotStatus, ::reloadLogin)
+    private val captiveUntil get() = login.until
     private var apiFailures = 0
     private var wantCore = false
     private var nextRestartAt: Long? = null
@@ -396,7 +397,7 @@ class Guardian(private val selfPackage: String, private val version: String) {
             coreTransitions--
             applyProtection()
             applyGates()
-            return !configApplyPending
+            return !configApplyPending && settings.enabled && wantCore && core.isRunning && apiUp
         } finally {
             addingLanListener = false
             if (!transitionEnded) coreTransitions--
@@ -658,17 +659,19 @@ class Guardian(private val selfPackage: String, private val version: String) {
 
     // region 健康检查（每秒）
 
+    private suspend fun reloadLogin(active: Boolean): Boolean {
+        // 结束登录时先拦住旧的临时直连规则，再等待内核切回普通配置
+        if (!active && settings.enabled && wantCore) configApplyPending = true
+        engine.update(fuseConfig(), mono())
+        applyProtection()
+        val applied = reloadCore(if (active) "Wi-Fi 登录" else "Wi-Fi 登录结束")
+        if (!active && applied && captiveUntil == null) log(EventLevel.INFO, "Wi-Fi 登录模式结束，恢复正常出站")
+        return applied
+    }
+
     private suspend fun tick() {
         val now = mono()
-        captiveUntil?.let { until ->
-            if (now >= until) {
-                captiveUntil = null
-                log(EventLevel.INFO, "Wi-Fi 登录模式结束，恢复正常出站")
-                engine.update(fuseConfig(), now)
-                applyProtection()
-                reloadCore("Wi-Fi 登录结束")
-            }
-        }
+        if (captiveUntil?.let { now >= it } == true) login.end()
         detectSuspend(now)
         syncOffload()
         if (!settings.enabled) return
@@ -1049,7 +1052,7 @@ class Guardian(private val selfPackage: String, private val version: String) {
             runtime = runtime.copy(hasSubscription = true)
             engine.update(fuseConfig(), mono())
             applyProtection()
-            reloadCore("导入订阅")
+            if (!reloadCore("导入订阅")) throw IOException("订阅已保存，但新配置尚未生效，正在等待重新应用")
         } else if (apiUp) {
             api.reloadProvider(GroupName.PROVIDER)
         }
@@ -1116,6 +1119,7 @@ class Guardian(private val selfPackage: String, private val version: String) {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (settings.subscription != sub) return IpcResponse.failure(e.message ?: "订阅已变更")
             settings = settings.copy(subscription = sub.copy(lastError = e.message))
             saveSettings()
             log(if (manual) EventLevel.WARNING else EventLevel.INFO, "订阅更新失败（继续使用旧节点）：${e.message}")
@@ -1154,9 +1158,9 @@ class Guardian(private val selfPackage: String, private val version: String) {
                 saveSettings()
                 engine.update(fuseConfig(), mono())
                 applyProtection()
-                reloadCore("移除订阅")
-                log(EventLevel.INFO, "订阅已移除，进入直连阻断模式")
-                IpcResponse(status = snapshotStatus())
+                val applied = reloadCore("移除订阅")
+                log(EventLevel.INFO, "订阅已移除")
+                snapshotStatus().afterReload(applied, "订阅已移除，但新配置")
             }
             IpcRequest.TripFuse -> {
                 engine.handle(FuseSignal.ManualTrip, mono())
@@ -1170,21 +1174,13 @@ class Guardian(private val selfPackage: String, private val version: String) {
                 IpcResponse(status = snapshotStatus())
             }
             is IpcRequest.CaptiveLogin -> {
+                if (!settings.enabled || !wantCore) return@withContext IpcResponse.failure("守护未运行")
                 val minutes = req.minutes.coerceIn(1, 10)
-                captiveUntil = mono() + minutes * 60_000L
-                log(EventLevel.INFO, "Wi-Fi 登录模式：$minutes 分钟内直连，AI 仍被阻断")
-                engine.update(fuseConfig(), mono())
-                applyProtection()
-                reloadCore("Wi-Fi 登录")
-                IpcResponse(status = snapshotStatus())
+                val result = login.start(minutes)
+                if (result.ok) log(EventLevel.INFO, "Wi-Fi 登录模式：$minutes 分钟内直连，AI 仍被阻断")
+                result
             }
-            IpcRequest.EndCaptiveLogin -> {
-                if (captiveUntil != null) {
-                    captiveUntil = mono()
-                    tick()
-                }
-                IpcResponse(status = snapshotStatus())
-            }
+            IpcRequest.EndCaptiveLogin -> login.end()
             IpcRequest.ControllerInfoRequest -> IpcResponse(controller = ControllerInfo(api.baseUrl, runtime.secret))
             is IpcRequest.Events -> {
                 // 游标比现有最大编号还大，说明界面拿的是旧编号，返回全部让界面重建
@@ -1245,6 +1241,7 @@ class Guardian(private val selfPackage: String, private val version: String) {
             } else {
                 log(EventLevel.WARNING, "守护已关闭：防火墙、TUN、私人 DNS 锁定全部撤销，AI 不再受保护")
                 wantCore = false
+                login.cancel()
                 configApplyPending = false
                 core.stop()
                 apiUp = false
